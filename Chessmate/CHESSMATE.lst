@@ -1,0 +1,2886 @@
+0001   0000             ;***********************************************************************
+0002   0000             ;
+0003   0000             ;  CHESSMATE.ASM - Commodore Chessmate main ROM ($F000-$FFFF)
+0004   0000             ;
+0005   0000             ;  Microchess 1.5 by Peter Jennings, Commodore Chessmate 1978
+0006   0000             ;  (the same ROM is used in the Novag Chess Champion MK II)
+0007   0000             ;
+0008   0000             ;  ROM dumps: 4K 6332 ROM 005_2179 (= chessmate.bin)
+0009   0000             ;             early models 2x 2K: 901462-01 ($F000) + 901462-02 ($F800)
+0010   0000             ;  Opening book: 6530-024 RRIOT ROM, see OPENBOOK.ASM
+0011   0000             ;
+0012   0000             ;  Reconstructed source, Hans Otten, 2022, 2024, 2026
+0013   0000             ;  Information on the RRIOT timer and the opening book by Michael Gardi
+0014   0000             ;  Names of variables and routines follow the original Microchess
+0015   0000             ;  source (KIM-1, 1976) wherever the Chessmate code is the same.
+0016   0000             ;
+0017   0000             ;  Build: tasm -65 -b CHESSMATE.ASM CHESSMATE.BIN
+0018   0000             ;  The binary is identical to the 4K ROM image.
+0019   0000             ;
+0020   0000             ;***********************************************************************
+0021   0000             ;
+0022   0000             ;  HARDWARE
+0023   0000             ;
+0024   0000             ;  CPU   MOS 6504, 1 MHz, 13 address lines (A0-A12), so all addresses
+0025   0000             ;        repeat every 8K. The program uses $8B00 for the RRIOT and
+0026   0000             ;        $F000 for the ROM (the vectors are at $FFFA-$FFFF).
+0027   0000             ;  RAM   2x 2111 = 256 bytes at $0000, mirrored at $0100: zero page
+0028   0000             ;        and stack are the same memory!
+0029   0000             ;  RRIOT 6530-024: I/O ports, timer, 64 bytes RAM, 1K ROM (opening book)
+0030   0000             ;        $8B00 I/O and timer   $8B80 RAM   $8C00 ROM
+0031   0000             ;  ROM   6332 4K at $1000-$1FFF (seen as $F000-$FFFF)
+0032   0000             ;
+0033   0000             ;  Port A  PA0-PA6  LED segments a-g (output) / keyboard return lines
+0034   0000             ;                   (input, active low)
+0035   0000             ;          PA7      "Chessmate loses" LED (bit 7 of segment output)
+0036   0000             ;  Port B  PB0-PB2  to 74LS145 1-of-10 decoder:
+0037   0000             ;                   0-3 = display digit 1-4 (left to right)
+0038   0000             ;                   4,5 = keyboard row select
+0039   0000             ;                   6,7 = the piezo speaker sits between outputs 6 and
+0040   0000             ;                         7; toggling PB0 while 6/7 is selected makes
+0041   0000             ;                         the sound
+0042   0000             ;          PB3      "check" LED
+0043   0000             ;          PB4      colour LEDs (0: Chessmate plays black,
+0044   0000             ;                   1: Chessmate plays white)
+0045   0000             ;          PB5-PB7  not available on the 6530-024 (CS1, CS2, IRQ)
+0046   0000             ;  The RRIOT timer interrupt (IRQ) drives the chess clocks.
+0047   0000             ;  The NEW GAME key is wired to the RESET line.
+0048   0000             ;
+0049   0000             ;  KEYBOARD CODES (as returned by GETKEY)
+0050   0000             ;
+0051   0000             ;    1-8   keys A/1 - H/8     9  CLEAR     $0A  ENTER     0 = no key
+0052   0000             ;
+0053   0000             ;  COMMANDS (letter key followed by ENTER)
+0054   0000             ;
+0055   0000             ;    A   Chessmate plays black (you play white)
+0056   0000             ;    B   check / change the board (verify mode)
+0057   0000             ;    C   chess clock mode
+0058   0000             ;    D   show the chess clocks
+0059   0000             ;    E   stop the chess clocks
+0060   0000             ;    F   show level, F n ENTER sets level n (1-8)
+0061   0000             ;    G   Chessmate moves now
+0062   0000             ;    H   Chessmate plays white (you play black)
+0063   0000             ;    from-to ENTER   your move, e.g. E2E4
+0064   0000             ;    CLEAR           restart the input
+0065   0000             ;
+0066   0000             ;***********************************************************************
+0067   0000             ;
+0068   0000             ;  BOARD REPRESENTATION (as Microchess)
+0069   0000             ;
+0070   0000             ;  Each piece has a fixed entry in the table BOARD holding its square.
+0071   0000             ;  A square is $RF: R = rank 0-7, F = file 0-7. A square with bit 3 or
+0072   0000             ;  bit 7 set is off the board, $CC marks a captured piece.
+0073   0000             ;  The board is always stored from the point of view of the side to
+0074   0000             ;  move: rank 0 is its own back rank, and its pieces are in BOARD
+0075   0000             ;  ($00-$10), the pieces of the other side in BK ($11-$21). REVERSE
+0076   0000             ;  exchanges the two halves and mirrors all squares (EOR #$77).
+0077   0000             ;  Chessmate uses 17 pieces per side (Microchess 16): entry 1 is a
+0078   0000             ;  spare queen used for pawn promotion.
+0079   0000             ;
+0080   0000             ;  Index  0 K  1 Q (spare, for promotion)  2 Q  3,4 R  5,6 B  7,8 N
+0081   0000             ;         9-16 P       (opponent: index + $11)
+0082   0000             ;
+0083   0000             ;  SIDE ($56) converts between internal squares and the display:
+0084   0000             ;    display = nibble swap (internal EOR SIDE + $11)   (file, rank 1-8)
+0085   0000             ;  SIDE = $70 if Chessmate plays black, $07 if it plays white. Bit 6
+0086   0000             ;  of SIDE is set when Chessmate plays black (tested with BIT SIDE).
+0087   0000             ;
+0088   0000             ;***********************************************************************
+0089   0000             ;
+0090   0000             ;  RRIOT 6530-024
+0091   0000             ;
+0092   0000             SAD     .EQU    $8B00        ;port A data: segments / key lines
+0093   0000             PADD    .EQU    $8B01        ;port A data direction
+0094   0000             SBD     .EQU    $8B02        ;port B data: decoder, LEDs
+0095   0000             PBDD    .EQU    $8B03        ;port B data direction
+0096   0000             CLK1T   .EQU    $8B04        ;write: timer /1, no IRQ
+0097   0000             CLK8T   .EQU    $8B05        ;write: timer /8, no IRQ
+0098   0000             CLK64T  .EQU    $8B06        ;write: timer /64, no IRQ
+0099   0000             CLKKT   .EQU    $8B07        ;write: timer /1024, no IRQ
+0100   0000             CLKRDI  .EQU    $8B07        ;read: bit 7 = timer has timed out
+0101   0000             CLKRDT  .EQU    $8B06        ;read: timer value, disables the IRQ
+0102   0000             CKINT   .EQU    $8B0E        ;read: timer value, IRQ enabled
+0103   0000                                         ;(free running, used as random number)
+0104   0000             CLKTI   .EQU    $8B0F        ;write: timer /1024 with IRQ
+0105   0000             ;
+0106   0000             RSRAM   .EQU    $8B80        ;RRIOT RAM: game record, 32 bytes
+0107   0000             BOOK    .EQU    $8C00        ;RRIOT ROM: opening book, 32x32 bytes
+0108   0000             BOOKEND .EQU    $8FE0        ;start of the last opening
+0109   0000             ;
+0110   0000             ;***********************************************************************
+0111   0000             ;
+0112   0000             ;  ZERO PAGE  (shared with the stack, $0100-$01FF is the same RAM)
+0113   0000             ;
+0114   0000             BOARD   .EQU    $00          ;$00-$10 squares of own pieces (side to move)
+0115   0000             BOARDP  .EQU    $09          ;$09-$10 own pawns
+0116   0000             BK      .EQU    $11          ;$11-$21 squares of the opponent's pieces
+0117   0000             BKQ     .EQU    $13          ;opponent's queen
+0118   0000             BKR1    .EQU    $14          ;opponent's rook 1
+0119   0000             BKR2    .EQU    $15          ;opponent's rook 2
+0120   0000             BKP     .EQU    $1A          ;$1A-$21 opponent's pawns
+0121   0000             PIECE   .EQU    $22          ;current piece under analysis
+0122   0000             SQUARE  .EQU    $23          ;to square or piece
+0123   0000             STATE   .EQU    $24          ;state of analysis
+0124   0000             VALUE   .EQU    $25          ;value of the move under analysis, high
+0125   0000             VALUEL  .EQU    $26          ;value low byte (fine points)
+0126   0000             BESTV   .EQU    $27          ;value of the best move found, high
+0127   0000             BESTVL  .EQU    $28          ;value low / from square of the move made
+0128   0000             BESTP   .EQU    $29          ;piece of the best move found
+0129   0000             BESTM   .EQU    $2A          ;to square of the best move found
+0130   0000             ;
+0131   0000             ;  Count table, cleared by GNMZ/GNMX, indexed by STATE (as Microchess)
+0132   0000             ;
+0133   0000             COUNT   .EQU    $2B          ;start of count table
+0134   0000             BCAP2   .EQU    $2B          ;opponent capture 2      (STATE $FC)
+0135   0000             WCAP2   .EQU    $2C          ;computer capture 2      (STATE $FD)
+0136   0000             BCAP1   .EQU    $2D          ;opponent capture 1      (STATE $FE)
+0137   0000             WCAP1   .EQU    $2E          ;computer capture 1      (STATE $FF)
+0138   0000             BCAP0   .EQU    $2F          ;opponent capture 0      (STATE 0)
+0139   0000             MOB     .EQU    $30          ;mobility                (+STATE)
+0140   0000             MAXC    .EQU    $31          ;maximum capture         (+STATE)
+0141   0000             CC      .EQU    $32          ;capture count           (+STATE)
+0142   0000             DEF     .EQU    $33          ;own pieces defended     (+STATE)
+0143   0000             BMOB    .EQU    $30          ;STATE 0: opponent's replies
+0144   0000             BMAXC   .EQU    $31          ;
+0145   0000             BCC     .EQU    $32          ;
+0146   0000             XMAXC   .EQU    $35          ;STATE 4: the candidate move itself
+0147   0000             WMOB    .EQU    $38          ;STATE 8: computer's continuation moves
+0148   0000             WMAXC   .EQU    $39          ;
+0149   0000             WCC     .EQU    $3A          ;
+0150   0000             WDEF    .EQU    $3B          ;
+0151   0000             PMOB    .EQU    $3C          ;STATE $C: position before the move
+0152   0000             PCC     .EQU    $3E          ;
+0153   0000             PDEF    .EQU    $3F          ;
+0154   0000             RANDOM  .EQU    $38          ;random number for the opening book,
+0155   0000                                         ;before the count table is used
+0156   0000             ;
+0157   0000             WCAP0   .EQU    $40          ;computer capture 0 (value captured)
+0158   0000             TSUM    .EQU    $45          ;exchange tree, running value  (,STATE)
+0159   0000             TBEST   .EQU    $46          ;exchange tree, best value     (,STATE)
+0160   0000                                         ;TBEST+0 = result of the exchange
+0161   0000             INCHEK  .EQU    $47          ;square attacked flag, 0 = attacked
+0162   0000             MOVEN   .EQU    $48          ;move table pointer (direction 1-16)
+0163   0000             SP1     .EQU    $49          ;stack pointer for stack 1
+0164   0000             MATEF   .EQU    $4A          ;mate search: this reply can be mated
+0165   0000             REPLY   .EQU    $4B          ;mate search: opponent has a reply
+0166   0000             MATE2   .EQU    $4C          ;mate search result, $FF = mate in 2
+0167   0000             TGAIN   .EQU    $4F          ;exchange tree: gain on level $FE
+0168   0000             TMAX    .EQU    $50          ;exchange tree: largest TGAIN
+0169   0000             TFLAG   .EQU    $51          ;exchange tree flag / temporary sum
+0170   0000             TLAST   .EQU    $52          ;exchange tree: last captured value
+0171   0000             TSAFE   .EQU    $53          ;0 = no answer to a capture (mated)
+0172   0000             TCNT    .EQU    $54          ;exchange tree: reply counter
+0173   0000             SIDE    .EQU    $56          ;$70 Chessmate black, $07 white
+0174   0000             LEGAL   .EQU    $57          ;player move found in the move list
+0175   0000             CASTLE  .EQU    $59          ;$FF Chessmate may still castle
+0176   0000             PCASTL  .EQU    $5A          ;not 0: the player has castled
+0177   0000             LASTM1  .EQU    $5B          ;to square of last computer move
+0178   0000             LASTM2  .EQU    $5C          ;to square of the move before
+0179   0000             LASTP1  .EQU    $5D          ;piece of last computer move
+0180   0000             LASTP2  .EQU    $5E          ;piece of the move before
+0181   0000             EPSQ    .EQU    $5F          ;en passant square
+0182   0000             MOVNUM  .EQU    $60          ;number of computer moves played
+0183   0000             SP2     .EQU    $61          ;stack pointer for stack 2
+0184   0000             TEMP2   .EQU    $68          ;temporary
+0185   0000             TEMP    .EQU    $69          ;temporary
+0186   0000             CSQ3    .EQU    $6A          ;$6A-$6F: rook can go quietly to
+0187   0000             CSQ4    .EQU    $6B          ;square 3, 4, 5, 6, 2, 1 of the back
+0188   0000             CSQ5    .EQU    $6C          ;rank, $FF = no. Used to decide on
+0189   0000             CSQ6    .EQU    $6D          ;castling.
+0190   0000             CSQ2    .EQU    $6E          ;
+0191   0000             CSQ1    .EQU    $6F          ;
+0192   0000             CAPT    .EQU    $70          ;index of the captured piece
+0193   0000             PFROM   .EQU    $71          ;last player move, from square
+0194   0000             PTO     .EQU    $72          ;last player move, to square
+0195   0000             BOOKST  .EQU    $74          ;opening book: 0/1 active, $F0 off
+0196   0000             RECPTR  .EQU    $75          ;pointer in game record RSRAM
+0197   0000             BOOKPT  .EQU    $76          ;pointer to the opening (2 bytes)
+0198   0000             LEDS    .EQU    $78          ;LED bits: 7 lose (PA7), 4 colour (PB4)
+0199   0000                                         ;3 check (PB3), 0-2 always 0
+0200   0000             CHECKV  .EQU    $79          ;WMAXC of the best move (=king: check)
+0201   0000             CLKPRE  .EQU    $7A          ;$7A/$7B clock prescaler white/black
+0202   0000             CLOCK   .EQU    $7C          ;$7C/$7D clock minutes white/black, BCD
+0203   0000             CLKSEL  .EQU    $7E          ;running clock 0 = white, 1 = black
+0204   0000             DMODE   .EQU    $7F          ;bit 7: display shows the clocks
+0205   0000             OLDKY   .EQU    $80          ;key input temporary (debounce)
+0206   0000             PROMP   .EQU    $81          ;opponent pawn that can promote, $FF none
+0207   0000             PROMS   .EQU    $82          ;square where it promotes
+0208   0000             DIS1    .EQU    $83          ;display digits 1,2 (left)
+0209   0000             DIS2    .EQU    $84          ;display digits 3,4 (right)
+0210   0000             CKLO    .EQU    $85          ;check test only if CKLO <= STATE
+0211   0000             CKHI    .EQU    $86          ;and STATE < CKHI
+0212   0000             DEPTH   .EQU    $87          ;exchange tree depth limit
+0213   0000             XSRCH   .EQU    $88          ;0: also search quiet replies (level 8)
+0214   0000             LEVEL   .EQU    $89          ;level 0-7 (displayed as 1-8)
+0215   0000             TREAT   .EQU    $8A          ;negative: threat found in the tree
+0216   0000             SNDCNT  .EQU    $8B          ;sound length counter
+0217   0000             ;
+0218   0000             ;  Second stack: Microchess uses two stacks. The normal stack starts at
+0219   0000             ;  $01FE (= $00FE) and grows down; the move stack (MOVE/UMOVE) starts at
+0220   0000             ;  $01B8 (= $00B8). Both live in the 256 bytes of RAM above $8B.
+0221   0000             ;
+0222   0000             STACK2  .EQU    $B8
+0223   0000             ;
+0224   0000             ;***********************************************************************
+0225   0000             ;
+0226   F000                     .ORG    $F000
+0227   F000             ;
+0228   F000             ;***********************************************************************
+0229   F000             ;
+0230   F000             ;  RESET - power on or NEW GAME key
+0231   F000             ;
+0232   F000             ;***********************************************************************
+0233   F000             ;
+0234   F000 D8          COLD    CLD                  ;binary mode
+0235   F001 58                  CLI                  ;allow the clock interrupt
+0236   F002 A2 FE               LDX     #$FE         ;init stack
+0237   F004 9A                  TXS
+0238   F005             ;
+0239   F005 A9 3F               LDA     #$3F         ;PB0-PB5 outputs
+0240   F007 8D 03 8B            STA     PBDD         ;(PB5-PB7 do not exist on the 6530-024)
+0241   F00A             ;
+0242   F00A             ;  Test and clear the RAM: write $FF, compare, write $00, compare.
+0243   F00A             ;  Hang with the faulty address in X if the RAM is bad.
+0244   F00A             ;
+0245   F00A A9 FF               LDA     #$FF
+0246   F00C A2 00               LDX     #$00
+0247   F00E 95 00       RAMTST  STA     BOARD,X
+0248   F010 D5 00               CMP     BOARD,X
+0249   F012 F0 05               BEQ     RAMOK
+0250   F014 B5 00       RAMERR  LDA     BOARD,X      ;RAM error: hang forever
+0251   F016 4C 14 F0            JMP     RAMERR
+0252   F019 CA          RAMOK   DEX
+0253   F01A D0 F2               BNE     RAMTST
+0254   F01C 49 FF               EOR     #$FF         ;$FF -> $00, second pass
+0255   F01E F0 EE               BEQ     RAMTST       ;all RAM is now 0
+0256   F020             ;
+0257   F020 A9 05               LDA     #$05         ;exchange tree: piece is safe
+0258   F022 85 53               STA     TSAFE
+0259   F024             ;
+0260   F024             ;  Set up the board from SETW (computer white, as Microchess), then
+0261   F024             ;  reverse it: Chessmate starts as black.
+0262   F024             ;
+0263   F024 A2 21               LDX     #$21         ;34 pieces
+0264   F026 BD 52 FE    WHSET   LDA     SETW,X       ;from setw
+0265   F029 95 00               STA     BOARD,X      ;to board
+0266   F02B CA                  DEX
+0267   F02C 10 F8               BPL     WHSET
+0268   F02E             ;
+0269   F02E 86 59               STX     CASTLE       ;$FF: Chessmate may castle
+0270   F030 20 F0 F2            JSR     REVERSE      ;Chessmate plays black
+0271   F033 A9 70               LDA     #$70
+0272   F035 85 56               STA     SIDE
+0273   F037             ;
+0274   F037             ;  Start sound: tones $20, $1C, ... $04 going up in pitch
+0275   F037             ;
+0276   F037 A9 20               LDA     #$20
+0277   F039 20 9C FF    STSND   JSR     TONE2        ;two tones
+0278   F03C 38                  SEC
+0279   F03D E9 04               SBC     #$04
+0280   F03F D0 F8               BNE     STSND
+0281   F041             ;
+0282   F041 A2 04               LDX     #$04         ;level 4
+0283   F043 4C 60 F2            JMP     SETLV1       ;set level, display dashes
+0284   F046             ;
+0285   F046             ;***********************************************************************
+0286   F046             ;
+0287   F046             ;  MAIN COMMAND LOOP
+0288   F046             ;
+0289   F046             ;***********************************************************************
+0290   F046             ;
+0291   F046             ;  NEWCMD: display "----" and get a new command
+0292   F046             ;
+0293   F046 A9 EE       NEWCMD  LDA     #$EE         ;four dashes
+0294   F048 85 83               STA     DIS1
+0295   F04A 85 84               STA     DIS2
+0296   F04C             ;
+0297   F04C             ;  CHESS: get a new command, the display is not changed
+0298   F04C             ;
+0299   F04C D8          CHESS   CLD                  ;initialize
+0300   F04D A2 FE               LDX     #$FE         ;two stacks
+0301   F04F 9A                  TXS
+0302   F050 A2 B8               LDX     #STACK2
+0303   F052 86 61               STX     SP2
+0304   F054 A5 78               LDA     LEDS         ;keep the lose and check LEDs
+0305   F056 29 88               AND     #$88
+0306   F058 24 56               BIT     SIDE         ;colour LED on if
+0307   F05A 70 02               BVS     CHESS1       ;Chessmate plays white
+0308   F05C 09 10               ORA     #$10
+0309   F05E 85 78       CHESS1  STA     LEDS
+0310   F060             ;
+0311   F060 A2 00               LDX     #$00         ;digit counter
+0312   F062 38          INLOOP  SEC                  ;(not used, GETKEY clears C)
+0313   F063 20 04 FF            JSR     GETKEY       ;display moves, get key
+0314   F066 C9 0A               CMP     #$0A         ;[ENTER]
+0315   F068 D0 03               BNE     INL1
+0316   F06A 4C B9 F0            JMP     ENTER
+0317   F06D C9 09       INL1    CMP     #$09         ;[CLEAR]
+0318   F06F F0 D5               BEQ     NEWCMD       ;start again
+0319   F071 E0 04               CPX     #$04         ;fifth digit:
+0320   F073 30 02               BMI     INL2
+0321   F075 A2 00               LDX     #$00         ;start a new entry
+0322   F077 E0 00       INL2    CPX     #$00         ;first digit:
+0323   F079 D0 04               BNE     INL3
+0324   F07B 86 83               STX     DIS1         ;clear the display
+0325   F07D 86 84               STX     DIS2
+0326   F07F 20 85 F0    INL3    JSR     PUTDIG       ;put the key in the display
+0327   F082 4C 62 F0            JMP     INLOOP
+0328   F085             ;
+0329   F085             ;  PUTDIG: put key A in digit X (0-3) of DIS1/DIS2, X = X+1
+0330   F085             ;
+0331   F085 E0 03       PUTDIG  CPX     #$03
+0332   F087 F0 16               BEQ     PUTD4
+0333   F089 E0 02               CPX     #$02
+0334   F08B F0 0E               BEQ     PUTD3
+0335   F08D E0 01               CPX     #$01
+0336   F08F F0 04               BEQ     PUTD2
+0337   F091 0A                  ASL     A            ;digit 1: high nibble DIS1
+0338   F092 0A                  ASL     A
+0339   F093 0A                  ASL     A
+0340   F094 0A                  ASL     A
+0341   F095 05 83       PUTD2   ORA     DIS1         ;digit 2: low nibble DIS1
+0342   F097 85 83               STA     DIS1
+0343   F099 E8                  INX
+0344   F09A 60                  RTS
+0345   F09B             ;
+0346   F09B 0A          PUTD3   ASL     A            ;digit 3: high nibble DIS2
+0347   F09C 0A                  ASL     A
+0348   F09D 0A                  ASL     A
+0349   F09E 0A                  ASL     A
+0350   F09F 05 84       PUTD4   ORA     DIS2         ;digit 4: low nibble DIS2
+0351   F0A1 85 84               STA     DIS2
+0352   F0A3 E8                  INX
+0353   F0A4 60                  RTS
+0354   F0A5             ;
+0355   F0A5             ;  CLKRST: clear both chess clocks and start the timer
+0356   F0A5             ;
+0357   F0A5 A9 00       CLKRST  LDA     #$00         ;clocks 00 00
+0358   F0A7 85 7C               STA     CLOCK
+0359   F0A9 85 7D               STA     CLOCK+1
+0360   F0AB 85 7E               STA     CLKSEL       ;white's clock runs
+0361   F0AD             ;
+0362   F0AD A9 F5               LDA     #$F5         ;first interrupt after 245*1024 us
+0363   F0AF 8D 0F 8B            STA     CLKTI        ;start timer with interrupt
+0364   F0B2             ;
+0365   F0B2 A9 F1               LDA     #$F1         ;241 ticks to the first minute
+0366   F0B4 85 7A               STA     CLKPRE
+0367   F0B6 85 7B               STA     CLKPRE+1
+0368   F0B8 60                  RTS
+0369   F0B9             ;
+0370   F0B9             ;***********************************************************************
+0371   F0B9             ;
+0372   F0B9             ;  [ENTER] pressed: X = number of digits entered
+0373   F0B9             ;
+0374   F0B9             ;***********************************************************************
+0375   F0B9             ;
+0376   F0B9 E0 04       ENTER   CPX     #$04         ;4 digits: a move
+0377   F0BB F0 0A               BEQ     PMOVE
+0378   F0BD E0 00               CPX     #$00         ;nothing entered
+0379   F0BF D0 03               BNE     ENTER1
+0380   F0C1 4C 46 F0            JMP     NEWCMD
+0381   F0C4 4C C4 F1    ENTER1  JMP     FUNC         ;1-3 digits: command
+0382   F0C7             ;
+0383   F0C7             ;-----------------------------------------------------------------------
+0384   F0C7             ;
+0385   F0C7             ;  PMOVE: the player's move, DIS1 = from, DIS2 = to (display form)
+0386   F0C7             ;
+0387   F0C7             ;-----------------------------------------------------------------------
+0388   F0C7             ;
+0389   F0C7 A5 60       PMOVE   LDA     MOVNUM       ;has Chessmate moved?
+0390   F0C9 D0 04               BNE     PMOVE1
+0391   F0CB 24 56               BIT     SIDE         ;no: when Chessmate is white it
+0392   F0CD 50 44               BVC     PERR1        ;must move first (key G)
+0393   F0CF             ;
+0394   F0CF A5 83       PMOVE1  LDA     DIS1         ;convert the move to squares as seen
+0395   F0D1 20 D1 F2            JSR     DTOSQ        ;by the player
+0396   F0D4 85 83               STA     DIS1
+0397   F0D6 A5 84               LDA     DIS2
+0398   F0D8 20 D1 F2            JSR     DTOSQ
+0399   F0DB 85 84               STA     DIS2
+0400   F0DD             ;
+0401   F0DD             ;  Generate all legal moves of the player (STATE 3, with check test)
+0402   F0DD             ;  and count in LEGAL how often the move entered is found.
+0403   F0DD             ;
+0404   F0DD A9 00               LDA     #$00
+0405   F0DF 85 57               STA     LEGAL
+0406   F0E1 A5 86               LDA     CKHI         ;check test for STATE 0-3
+0407   F0E3 48                  PHA
+0408   F0E4 A9 04               LDA     #$04
+0409   F0E6 85 86               STA     CKHI
+0410   F0E8 A2 03               LDX     #$03         ;STATE = 3
+0411   F0EA 86 24               STX     STATE
+0412   F0EC 20 F0 F2            JSR     REVERSE      ;player's side
+0413   F0EF 20 7B F6            JSR     GNM          ;generate, JANUS counts LEGAL
+0414   F0F2 20 F0 F2            JSR     REVERSE      ;Chessmate's side
+0415   F0F5 68                  PLA
+0416   F0F6 85 86               STA     CKHI
+0417   F0F8             ;
+0418   F0F8 A5 84               LDA     DIS2         ;convert the move to Chessmate's
+0419   F0FA 49 77               EOR     #$77         ;view of the board
+0420   F0FC 85 84               STA     DIS2
+0421   F0FE 85 23               STA     SQUARE
+0422   F100 85 72               STA     PTO          ;keep the player's move
+0423   F102 A5 83               LDA     DIS1
+0424   F104 49 77               EOR     #$77
+0425   F106 85 83               STA     DIS1
+0426   F108 85 71               STA     PFROM
+0427   F10A             ;
+0428   F10A A2 11               LDX     #$11         ;which piece stands on the
+0429   F10C D5 11       PMSRCH  CMP     BK,X         ;from square? (X = $11 compares
+0430   F10E                                         ;PIECE, $22, as well)
+0431   F10E F0 06               BEQ     PMFND
+0432   F110 CA                  DEX
+0433   F111 10 F9               BPL     PMSRCH
+0434   F113 4C D9 F2    PERR1   JMP     ERROR        ;no piece: error
+0435   F116             ;
+0436   F116 8A          PMFND   TXA                  ;piece found
+0437   F117 18                  CLC
+0438   F118 69 11               ADC     #$11         ;index in BOARD
+0439   F11A 85 22               STA     PIECE
+0440   F11C C6 57               DEC     LEGAL        ;exactly one legal move found?
+0441   F11E D0 29               BNE     PSPEC        ;no: special move?
+0442   F120 20 CE F7            JSR     MOVE         ;yes: make it
+0443   F123             ;
+0444   F123             ;  Promotion: a player's pawn on Chessmate's back rank becomes the
+0445   F123             ;  first captured (free) piece from the spare queen ($12) on.
+0446   F123             ;
+0447   F123 A6 22               LDX     PIECE
+0448   F125 E0 1A               CPX     #BKP         ;pawn?
+0449   F127 30 17               BMI     PMDONE
+0450   F129 A5 23               LDA     SQUARE       ;to rank 0?
+0451   F12B 29 F0               AND     #$F0
+0452   F12D D0 11               BNE     PMDONE
+0453   F12F A9 CC               LDA     #$CC         ;remove the pawn
+0454   F131 95 00               STA     BOARD,X
+0455   F133 A2 12               LDX     #BK+1        ;find a free piece
+0456   F135 B5 00       PROM1   LDA     BOARD,X
+0457   F137 30 03               BMI     PROM2
+0458   F139 E8                  INX
+0459   F13A D0 F9               BNE     PROM1
+0460   F13C A5 23       PROM2   LDA     SQUARE       ;put it on the square
+0461   F13E 95 00               STA     BOARD,X
+0462   F140             ;
+0463   F140 A5 78       PMDONE  LDA     LEDS         ;check and lose LEDs off
+0464   F142 29 10               AND     #$10
+0465   F144 85 78               STA     LEDS
+0466   F146 4C 81 F3    TOGO    JMP     GO           ;Chessmate's move
+0467   F149             ;
+0468   F149             ;  PSPEC: move not in the list: castling or en passant?
+0469   F149             ;
+0470   F149 A6 22       PSPEC   LDX     PIECE
+0471   F14B E0 11               CPX     #BK          ;king?
+0472   F14D D0 4E               BNE     PEPAS
+0473   F14F A6 5A               LDX     PCASTL       ;castling only once
+0474   F151 D0 6E               BNE     PERR2
+0475   F153 24 56               BIT     SIDE
+0476   F155 50 22               BVC     PCSTB        ;Chessmate white: player castles black
+0477   F157             ;
+0478   F157             ;  The player plays white (king on $74 in Chessmate's view). The rook
+0479   F157             ;  is moved here; the king is moved by MOVE.
+0480   F157             ;
+0481   F157 A5 83               LDA     DIS1         ;king on e1?
+0482   F159 C9 74               CMP     #$74
+0483   F15B D0 64               BNE     PERR2
+0484   F15D A5 84               LDA     DIS2
+0485   F15F C9 76               CMP     #$76         ;king to g1: short castling
+0486   F161 D0 09               BNE     PCSTW2
+0487   F163 20 CE F7            JSR     MOVE
+0488   F166 A9 75               LDA     #$75         ;rook h1 to f1
+0489   F168 85 14               STA     BKR1
+0490   F16A D0 2D               BNE     PCDONE
+0491   F16C C9 72       PCSTW2  CMP     #$72         ;king to c1: long castling
+0492   F16E D0 51               BNE     PERR2
+0493   F170 20 CE F7            JSR     MOVE
+0494   F173 A9 73               LDA     #$73         ;rook a1 to d1
+0495   F175 85 15               STA     BKR2
+0496   F177 D0 20               BNE     PCDONE
+0497   F179             ;
+0498   F179             ;  The player plays black (king on $73 in Chessmate's view)
+0499   F179             ;
+0500   F179 A5 83       PCSTB   LDA     DIS1         ;king on e8?
+0501   F17B C9 73               CMP     #$73
+0502   F17D D0 42               BNE     PERR2
+0503   F17F A5 84               LDA     DIS2
+0504   F181 C9 71               CMP     #$71         ;king to g8: short castling
+0505   F183 D0 09               BNE     PCSTB2
+0506   F185 20 CE F7            JSR     MOVE
+0507   F188 A9 72               LDA     #$72         ;rook h8 to f8
+0508   F18A 85 14               STA     BKR1
+0509   F18C D0 0B               BNE     PCDONE
+0510   F18E C9 75       PCSTB2  CMP     #$75         ;king to c8: long castling
+0511   F190 D0 2F               BNE     PERR2
+0512   F192 20 CE F7            JSR     MOVE
+0513   F195 A9 74               LDA     #$74         ;rook a8 to d8
+0514   F197 85 15               STA     BKR2
+0515   F199 85 5A       PCDONE  STA     PCASTL       ;player has castled
+0516   F19B D0 A9               BNE     TOGO
+0517   F19D             ;
+0518   F19D             ;  PEPAS: en passant. A player's pawn on Chessmate's rank 3 moves to
+0519   F19D             ;  EPSQ, the square the last Chessmate pawn passed with a double step.
+0520   F19D             ;
+0521   F19D E0 1A       PEPAS   CPX     #BKP         ;pawn?
+0522   F19F 30 20               BMI     PERR2
+0523   F1A1 A5 5F               LDA     EPSQ         ;to the en passant square?
+0524   F1A3 C5 84               CMP     DIS2
+0525   F1A5 D0 1A               BNE     PERR2
+0526   F1A7 18                  CLC                  ;square of the pawn passed
+0527   F1A8 69 10               ADC     #$10
+0528   F1AA 85 23               STA     SQUARE
+0529   F1AC B5 00               LDA     BOARD,X      ;player's pawn on rank 3?
+0530   F1AE 29 F0               AND     #$F0
+0531   F1B0 C9 30               CMP     #$30
+0532   F1B2 D0 0D               BNE     PERR2
+0533   F1B4 20 CE F7            JSR     MOVE         ;capture the pawn
+0534   F1B7 A5 84               LDA     DIS2
+0535   F1B9 85 23               STA     SQUARE
+0536   F1BB 20 CE F7            JSR     MOVE         ;and move to the e.p. square
+0537   F1BE 4C 81 F3            JMP     GO
+0538   F1C1             ;
+0539   F1C1 4C D9 F2    PERR2   JMP     ERROR
+0540   F1C4             ;
+0541   F1C4             ;-----------------------------------------------------------------------
+0542   F1C4             ;
+0543   F1C4             ;  FUNC: command key + [ENTER], DIS1 high nibble = command key
+0544   F1C4             ;
+0545   F1C4             ;-----------------------------------------------------------------------
+0546   F1C4             ;
+0547   F1C4 A5 83       FUNC    LDA     DIS1
+0548   F1C6 29 F0               AND     #$F0
+0549   F1C8 C9 10               CMP     #$10         ;[A] Chessmate plays black
+0550   F1CA D0 12               BNE     FUNCH
+0551   F1CC 24 56               BIT     SIDE         ;already black?
+0552   F1CE 70 0B               BVS     FUNCX
+0553   F1D0 20 F0 F2            JSR     REVERSE      ;change sides
+0554   F1D3 A9 70               LDA     #$70
+0555   F1D5 A2 00               LDX     #$00         ;white's clock
+0556   F1D7 85 56       SETSID  STA     SIDE
+0557   F1D9 86 7E               STX     CLKSEL
+0558   F1DB 4C 46 F0    FUNCX   JMP     NEWCMD
+0559   F1DE             ;
+0560   F1DE C9 80       FUNCH   CMP     #$80         ;[H] Chessmate plays white
+0561   F1E0 D0 0D               BNE     FUNCG
+0562   F1E2 24 56               BIT     SIDE         ;already white?
+0563   F1E4 50 F5               BVC     FUNCX
+0564   F1E6 20 F0 F2            JSR     REVERSE      ;change sides
+0565   F1E9 A9 07               LDA     #$07
+0566   F1EB A2 01               LDX     #$01         ;black's clock
+0567   F1ED D0 E8               BNE     SETSID
+0568   F1EF             ;
+0569   F1EF C9 70       FUNCG   CMP     #$70         ;[G] Chessmate moves now
+0570   F1F1 D0 03               BNE     FUNCB
+0571   F1F3 4C 81 F3            JMP     GO
+0572   F1F6             ;
+0573   F1F6             ;  [B] verify / change the board. Shows all pieces, player's pieces
+0574   F1F6             ;  first (pawns ... king), then Chessmate's. ENTER = next piece,
+0575   F1F6             ;  two digits = new square, CLEAR = remove the piece.
+0576   F1F6             ;
+0577   F1F6 C9 20       FUNCB   CMP     #$20         ;[B]
+0578   F1F8 D0 51               BNE     FUNCF
+0579   F1FA A2 02               LDX     #$02         ;digits 3,4 can be entered
+0580   F1FC A0 21               LDY     #$21         ;last piece
+0581   F1FE B9 94 FE    VERNXT  LDA     PSYM,Y       ;piece symbol
+0582   F201 85 83               STA     DIS1
+0583   F203 B9 00 00            LDA     BOARD,Y      ;square
+0584   F206 30 26               BMI     VERCAP       ;captured: blank
+0585   F208 20 D9 F5            JSR     SQTOD        ;to display form
+0586   F20B 85 84       VERSQ   STA     DIS2
+0587   F20D 20 04 FF    VERKEY  JSR     GETKEY       ;display moves, get key
+0588   F210 C9 0A               CMP     #$0A         ;[ENTER]
+0589   F212 D0 22               BNE     VERDIG
+0590   F214 A2 F0               LDX     #$F0         ;board changed: opening book off
+0591   F216 86 74               STX     BOOKST
+0592   F218 A2 02               LDX     #$02         ;and no castling for Chessmate
+0593   F21A 86 59               STX     CASTLE
+0594   F21C A5 84               LDA     DIS2         ;no square: captured
+0595   F21E F0 12               BEQ     VERREM
+0596   F220 20 D1 F2            JSR     DTOSQ        ;to square
+0597   F223 49 77               EOR     #$77
+0598   F225 99 00 00    VERPUT  STA     BOARD,Y      ;(CLEAR gives a square with bit 7 set,
+0599   F228 88                  DEY                  ;which is a captured piece)
+0600   F229 10 D3               BPL     VERNXT       ;next piece
+0601   F22B 4C 46 F0            JMP     NEWCMD       ;all done: "----"
+0602   F22E             ;
+0603   F22E A9 00       VERCAP  LDA     #$00         ;blank digits 3,4
+0604   F230 F0 D9               BEQ     VERSQ
+0605   F232 A9 CC       VERREM  LDA     #$CC         ;captured
+0606   F234 D0 EF               BNE     VERPUT
+0607   F236             ;
+0608   F236 E0 02       VERDIG  CPX     #$02         ;first digit of a new square:
+0609   F238 D0 06               BNE     VERD1
+0610   F23A 48                  PHA                  ;clear digits 3,4
+0611   F23B A9 00               LDA     #$00
+0612   F23D 85 84               STA     DIS2
+0613   F23F 68                  PLA
+0614   F240 20 85 F0    VERD1   JSR     PUTDIG       ;put the digit in the display
+0615   F243 E0 04               CPX     #$04         ;both digits: start again
+0616   F245 30 C6               BMI     VERKEY
+0617   F247 A2 02               LDX     #$02
+0618   F249 D0 C2               BNE     VERKEY
+0619   F24B             ;
+0620   F24B             ;  [F] level: F ENTER shows the level, F n ENTER sets level n
+0621   F24B             ;
+0622   F24B C9 60       FUNCF   CMP     #$60         ;[F]
+0623   F24D D0 30               BNE     FUNCE
+0624   F24F E0 02               CPX     #$02         ;F n?
+0625   F251 F0 08               BEQ     SETLV
+0626   F253 A6 89               LDX     LEVEL        ;show level "F  n"
+0627   F255 E8                  INX
+0628   F256 86 84               STX     DIS2
+0629   F258 4C 4C F0            JMP     CHESS
+0630   F25B             ;
+0631   F25B A5 83       SETLV   LDA     DIS1         ;level 1-8
+0632   F25D 29 0F               AND     #$0F
+0633   F25F AA                  TAX
+0634   F260 CA          SETLV1  DEX                  ;level 0-7
+0635   F261 10 03               BPL     SETLV2
+0636   F263 4C D9 F2            JMP     ERROR
+0637   F266 BD 74 FE    SETLV2  LDA     LVCKLO,X     ;get the level parameters
+0638   F269 86 89               STX     LEVEL
+0639   F26B 85 85               STA     CKLO
+0640   F26D BD 7C FE            LDA     LVCKHI,X
+0641   F270 85 86               STA     CKHI
+0642   F272 BD 84 FE            LDA     LVDEPT,X
+0643   F275 85 87               STA     DEPTH
+0644   F277 BD 8C FE            LDA     LVXSRC,X
+0645   F27A 85 88               STA     XSRCH
+0646   F27C 4C 46 F0    FUNCX2  JMP     NEWCMD
+0647   F27F             ;
+0648   F27F C9 50       FUNCE   CMP     #$50         ;[E] stop the clocks
+0649   F281 D0 06               BNE     FUNCD
+0650   F283 20 C4 F2            JSR     CLKSTP
+0651   F286 4C 46 F0    FUNCX3  JMP     NEWCMD
+0652   F289             ;
+0653   F289 C9 40       FUNCD   CMP     #$40         ;[D] show the clocks
+0654   F28B D0 05               BNE     FUNCC
+0655   F28D 20 02 FF            JSR     GETKYC       ;until a key is pressed
+0656   F290 D0 F4               BNE     FUNCX3
+0657   F292             ;
+0658   F292             ;  [C] chess clock mode. H starts white's clock, A starts black's
+0659   F292             ;  clock, E stops the clocks, any other key leaves the mode.
+0660   F292             ;
+0661   F292 C9 30       FUNCC   CMP     #$30         ;[C]
+0662   F294 D0 38               BNE     FUNCER
+0663   F296 20 A5 F0            JSR     CLKRST       ;clocks to 00 00
+0664   F299 D0 23               BNE     CLKMD4       ;(JMP) clocks stopped
+0665   F29B 20 02 FF    CLKMD   JSR     GETKYC       ;show clocks, get key
+0666   F29E C9 08       CLKMD1  CMP     #$08         ;[H]: white's clock
+0667   F2A0 D0 0A               BNE     CLKMD2
+0668   F2A2 A9 10               LDA     #$10
+0669   F2A4 85 78               STA     LEDS
+0670   F2A6 A9 00               LDA     #$00
+0671   F2A8 85 7E               STA     CLKSEL
+0672   F2AA F0 EF               BEQ     CLKMD
+0673   F2AC C9 01       CLKMD2  CMP     #$01         ;[A]: black's clock
+0674   F2AE D0 0A               BNE     CLKMD3
+0675   F2B0 A9 01               LDA     #$01
+0676   F2B2 85 7E               STA     CLKSEL
+0677   F2B4 A9 00               LDA     #$00
+0678   F2B6 85 78               STA     LEDS
+0679   F2B8 F0 E1               BEQ     CLKMD
+0680   F2BA C9 05       CLKMD3  CMP     #$05         ;[E]: stop
+0681   F2BC D0 BE               BNE     FUNCX2       ;other key: leave
+0682   F2BE 20 C4 F2    CLKMD4  JSR     CLKSTP
+0683   F2C1 4C 9E F2            JMP     CLKMD1
+0684   F2C4             ;
+0685   F2C4             ;  CLKSTP: stop the clocks until a key is pressed. Reading the timer at
+0686   F2C4             ;  CLKRDT disables the timer interrupt; writing the value back to CLKTI
+0687   F2C4             ;  restarts it.
+0688   F2C4             ;
+0689   F2C4 AE 06 8B    CLKSTP  LDX     CLKRDT       ;read timer, IRQ off
+0690   F2C7 20 02 FF            JSR     GETKYC       ;show clocks, wait for a key
+0691   F2CA 8E 0F 8B            STX     CLKTI        ;restart timer with IRQ
+0692   F2CD 60                  RTS
+0693   F2CE             ;
+0694   F2CE 4C D9 F2    FUNCER  JMP     ERROR
+0695   F2D1             ;
+0696   F2D1             ;  DTOSQ: display form (file, rank) to square, seen by the player.
+0697   F2D1             ;  The result EOR #$77 is the square seen by Chessmate.
+0698   F2D1             ;
+0699   F2D1 38          DTOSQ   SEC
+0700   F2D2 E9 11               SBC     #$11
+0701   F2D4 45 56               EOR     SIDE
+0702   F2D6 4C DE F5            JMP     SWAPN
+0703   F2D9             ;
+0704   F2D9             ;  ERROR: show " ? ?", buzz, and get a new move
+0705   F2D9             ;
+0706   F2D9 A9 0A       ERROR   LDA     #$0A         ;"?"
+0707   F2DB 85 83               STA     DIS1
+0708   F2DD 85 84               STA     DIS2
+0709   F2DF C6 8B               DEC     SNDCNT       ;$FF: 8 times
+0710   F2E1 20 9A FF    ERR1    JSR     TONE8        ;tone
+0711   F2E4 20 34 FF            JSR     DLY64        ;and show the display
+0712   F2E7 46 8B               LSR     SNDCNT
+0713   F2E9 D0 F6               BNE     ERR1
+0714   F2EB A2 00               LDX     #$00
+0715   F2ED 4C 62 F0            JMP     INLOOP
+0716   F2F0             ;
+0717   F2F0             ;***********************************************************************
+0718   F2F0             ;
+0719   F2F0             ;  REVERSE: exchange sides. The pieces of both sides change places in
+0720   F2F0             ;  the table and all squares are mirrored (EOR #$77).
+0721   F2F0             ;
+0722   F2F0             ;***********************************************************************
+0723   F2F0             ;
+0724   F2F0 A2 10       REVERSE LDX     #$10         ;17 pieces
+0725   F2F2 B4 11       ETC     LDY     BK,X         ;exchange
+0726   F2F4 B5 00               LDA     BOARD,X      ;and mirror
+0727   F2F6 49 77               EOR     #$77
+0728   F2F8 95 11               STA     BK,X
+0729   F2FA 98                  TYA
+0730   F2FB 49 77               EOR     #$77
+0731   F2FD 95 00               STA     BOARD,X
+0732   F2FF CA                  DEX
+0733   F300 10 F0               BPL     ETC
+0734   F302 60                  RTS
+0735   F303             ;
+0736   F303             ;***********************************************************************
+0737   F303             ;
+0738   F303             ;  BKMOVE: play the move from the opening book at (BOOKPT),Y
+0739   F303             ;
+0740   F303             ;***********************************************************************
+0741   F303             ;
+0742   F303 B1 76       BKMOVE  LDA     (BOOKPT),Y   ;from square
+0743   F305 48                  PHA
+0744   F306 C8                  INY
+0745   F307 B1 76               LDA     (BOOKPT),Y   ;to square
+0746   F309 85 2A               STA     BESTM
+0747   F30B 68                  PLA
+0748   F30C A2 11               LDX     #$11         ;find the piece
+0749   F30E D5 00       BKM1    CMP     BOARD,X
+0750   F310 F0 06               BEQ     BKM2
+0751   F312 CA                  DEX
+0752   F313 10 F9               BPL     BKM1
+0753   F315 4C 2B F4            JMP     BKOFF        ;not there: book off, think
+0754   F318             ;
+0755   F318 86 29       BKM2    STX     BESTP        ;piece found
+0756   F31A E0 00               CPX     #$00         ;king: castling?
+0757   F31C D0 2B               BNE     BKM6
+0758   F31E             ;
+0759   F31E             ;  The book castles: move the rook here, the king later
+0760   F31E             ;
+0761   F31E A5 2A               LDA     BESTM
+0762   F320 A2 03               LDX     #$03         ;rook 1
+0763   F322 C9 06               CMP     #$06         ;black O-O: e8-g8
+0764   F324 D0 06               BNE     BKM3
+0765   F326 A9 05               LDA     #$05         ;rook h8 to f8
+0766   F328 95 00               STA     BOARD,X
+0767   F32A D0 1D               BNE     BKM6
+0768   F32C C9 01       BKM3    CMP     #$01         ;white O-O: e1-g1
+0769   F32E D0 06               BNE     BKM4
+0770   F330 A9 02               LDA     #$02         ;rook h1 to f1
+0771   F332 95 00               STA     BOARD,X
+0772   F334 D0 13               BNE     BKM6
+0773   F336 E8          BKM4    INX                  ;rook 2
+0774   F337 C9 02               CMP     #$02         ;black O-O-O: e8-c8
+0775   F339 D0 06               BNE     BKM5
+0776   F33B A9 03               LDA     #$03         ;rook a8 to d8
+0777   F33D 95 00               STA     BOARD,X
+0778   F33F D0 08               BNE     BKM6
+0779   F341 C9 05       BKM5    CMP     #$05         ;white O-O-O: e1-c1
+0780   F343 D0 04               BNE     BKM6
+0781   F345 A9 04               LDA     #$04         ;rook a1 to d1
+0782   F347 95 00               STA     BOARD,X
+0783   F349 4C 14 F5    BKM6    JMP     MAKEMV       ;make the move
+0784   F34C             ;
+0785   F34C             ;***********************************************************************
+0786   F34C             ;
+0787   F34C             ;  IRQ: RRIOT timer interrupt, every 244*1024 us = 1/4 second.
+0788   F34C             ;  Every 240 interrupts one minute is added to the running clock.
+0789   F34C             ;  The clocks count minutes 00-59 in BCD.
+0790   F34C             ;
+0791   F34C             ;***********************************************************************
+0792   F34C             ;
+0793   F34C 48          IRQ     PHA                  ;save registers
+0794   F34D 8A                  TXA
+0795   F34E 48                  PHA
+0796   F34F 98                  TYA
+0797   F350 48                  PHA
+0798   F351 A9 5D               LDA     #$5D         ;short wait (93 us), this also
+0799   F353 8D 04 8B            STA     CLK1T        ;clears the timer interrupt
+0800   F356 2C 07 8B    IRQ1    BIT     CLKRDI       ;timed out?
+0801   F359 10 FB               BPL     IRQ1
+0802   F35B A6 7E               LDX     CLKSEL       ;running clock
+0803   F35D D6 7A               DEC     CLKPRE,X     ;1/4 seconds
+0804   F35F D0 12               BNE     IRQ3
+0805   F361 A9 F0               LDA     #$F0         ;240 = 1 minute
+0806   F363 95 7A               STA     CLKPRE,X
+0807   F365 F8                  SED                  ;add one minute
+0808   F366 18                  CLC
+0809   F367 B5 7C               LDA     CLOCK,X
+0810   F369 69 01               ADC     #$01
+0811   F36B C9 60               CMP     #$60         ;60 minutes:
+0812   F36D D0 02               BNE     IRQ2
+0813   F36F A9 00               LDA     #$00         ;back to 00
+0814   F371 95 7C       IRQ2    STA     CLOCK,X
+0815   F373 A9 F4       IRQ3    LDA     #$F4         ;restart the timer with IRQ
+0816   F375 8D 0F 8B            STA     CLKTI
+0817   F378 68                  PLA                  ;restore registers
+0818   F379 A8                  TAY
+0819   F37A 68                  PLA
+0820   F37B AA                  TAX
+0821   F37C 68                  PLA
+0822   F37D 40                  RTI
+0823   F37E             ;
+0824   F37E             ;***********************************************************************
+0825   F37E             ;
+0826   F37E             ;  GO: Chessmate's move. Play from the opening book or think.
+0827   F37E             ;
+0828   F37E             ;***********************************************************************
+0829   F37E             ;
+0830   F37E 4C D9 F2    GOERR   JMP     ERROR
+0831   F381             ;
+0832   F381 A5 00       GO      LDA     BOARD        ;a king is captured:
+0833   F383 30 F9               BMI     GOERR        ;game over
+0834   F385 A5 11               LDA     BK
+0835   F387 30 F5               BMI     GOERR
+0836   F389 A9 00               LDA     #$00         ;no en passant
+0837   F38B 85 5F               STA     EPSQ
+0838   F38D AD 0E 8B            LDA     CKINT        ;random number
+0839   F390 85 38               STA     RANDOM
+0840   F392 A9 00               LDA     #$00         ;Chessmate's clock runs:
+0841   F394 24 56               BIT     SIDE         ;0 = white
+0842   F396 50 02               BVC     GO1
+0843   F398 A9 01               LDA     #$01         ;1 = black
+0844   F39A 85 7E       GO1     STA     CLKSEL
+0845   F39C             ;
+0846   F39C             ;  Did the player's last move have a pawn double step? Then the
+0847   F39C             ;  square passed is the en passant square for Chessmate.
+0848   F39C             ;
+0849   F39C A5 22               LDA     PIECE
+0850   F39E C9 1A               CMP     #BKP         ;pawn?
+0851   F3A0 30 10               BMI     GO2
+0852   F3A2 A5 71               LDA     PFROM
+0853   F3A4 38                  SEC
+0854   F3A5 E5 72               SBC     PTO
+0855   F3A7 C9 20               CMP     #$20         ;two ranks?
+0856   F3A9 D0 07               BNE     GO2
+0857   F3AB A5 72               LDA     PTO          ;square passed
+0858   F3AD 18                  CLC
+0859   F3AE 69 10               ADC     #$10
+0860   F3B0 85 5F               STA     EPSQ
+0861   F3B2             ;
+0862   F3B2             ;  Add the player's move to the game record (not at the start of the
+0863   F3B2             ;  game when Chessmate plays white).
+0864   F3B2             ;
+0865   F3B2 A4 75       GO2     LDY     RECPTR       ;first move of the game?
+0866   F3B4 D0 11               BNE     GO3
+0867   F3B6 A5 74               LDA     BOOKST       ;book active:
+0868   F3B8 30 03               BMI     GO2A
+0869   F3BA 20 A5 F0            JSR     CLKRST       ;start the clocks
+0870   F3BD 24 56       GO2A    BIT     SIDE         ;Chessmate white: no player
+0871   F3BF 50 14               BVC     GO4          ;move to record
+0872   F3C1 A5 71               LDA     PFROM        ;Chessmate black and no player
+0873   F3C3 05 72               ORA     PTO          ;move: error
+0874   F3C5 F0 B7               BEQ     GOERR
+0875   F3C7 A5 71       GO3     LDA     PFROM        ;record the player's move as seen
+0876   F3C9 49 77               EOR     #$77         ;by the player
+0877   F3CB 20 ED F5            JSR     RECORD
+0878   F3CE A5 72               LDA     PTO
+0879   F3D0 49 77               EOR     #$77
+0880   F3D2 20 ED F5            JSR     RECORD
+0881   F3D5             ;
+0882   F3D5             ;  Opening book. Start with a random opening, look for an opening
+0883   F3D5             ;  that matches the game record, try all openings from there to the
+0884   F3D5             ;  end and once more from the start, then switch the book off.
+0885   F3D5             ;
+0886   F3D5 A5 74       GO4     LDA     BOOKST       ;book off?
+0887   F3D7 30 56               BMI     THINK
+0888   F3D9 A9 00               LDA     #$00         ;first search
+0889   F3DB 85 74               STA     BOOKST
+0890   F3DD A5 38               LDA     RANDOM       ;random opening 0-31:
+0891   F3DF 29 03               AND     #$03         ;bits 0,1 = address bits 8,9
+0892   F3E1 09 8C               ORA     #BOOK/256
+0893   F3E3 85 77               STA     BOOKPT+1
+0894   F3E5 A5 38               LDA     RANDOM       ;bits 2-4 = address bits 5-7
+0895   F3E7 29 1C               AND     #$1C
+0896   F3E9 0A                  ASL     A
+0897   F3EA 0A                  ASL     A
+0898   F3EB 0A                  ASL     A
+0899   F3EC 85 76               STA     BOOKPT
+0900   F3EE             ;
+0901   F3EE A0 00       BKSRCH  LDY     #$00         ;compare the game record
+0902   F3F0 C4 75               CPY     RECPTR       ;with this opening
+0903   F3F2 F0 0C               BEQ     BKFND
+0904   F3F4 B9 80 8B    BKCMP   LDA     RSRAM,Y
+0905   F3F7 D1 76               CMP     (BOOKPT),Y
+0906   F3F9 D0 08               BNE     BKNXT
+0907   F3FB C8                  INY
+0908   F3FC C4 75               CPY     RECPTR
+0909   F3FE D0 F4               BNE     BKCMP
+0910   F400 4C 03 F3    BKFND   JMP     BKMOVE       ;same: play the next book move
+0911   F403             ;
+0912   F403 A5 76       BKNXT   LDA     BOOKPT       ;next opening
+0913   F405 18                  CLC
+0914   F406 69 20               ADC     #$20
+0915   F408 85 76               STA     BOOKPT
+0916   F40A A5 77               LDA     BOOKPT+1
+0917   F40C 69 00               ADC     #$00
+0918   F40E 85 77               STA     BOOKPT+1
+0919   F410 A5 76               LDA     BOOKPT       ;past the last one?
+0920   F412 C9 E1               CMP     #(BOOKEND+1)&$FF
+0921   F414 A5 77               LDA     BOOKPT+1
+0922   F416 E9 8F               SBC     #BOOKEND/256
+0923   F418 90 D4               BCC     BKSRCH
+0924   F41A A5 74               LDA     BOOKST       ;second search done:
+0925   F41C D0 0D               BNE     BKOFF
+0926   F41E E6 74               INC     BOOKST       ;second search from the start
+0927   F420 A9 8C               LDA     #BOOK/256
+0928   F422 85 77               STA     BOOKPT+1
+0929   F424 A9 00               LDA     #BOOK&$FF
+0930   F426 85 76               STA     BOOKPT
+0931   F428 4C EE F3            JMP     BKSRCH
+0932   F42B             ;
+0933   F42B A9 F0       BKOFF   LDA     #$F0         ;switch the book off
+0934   F42D 85 74               STA     BOOKST
+0935   F42F             ;
+0936   F42F             ;-----------------------------------------------------------------------
+0937   F42F             ;
+0938   F42F             ;  THINK: find the best move (as Microchess GO/NOOPEN)
+0939   F42F             ;
+0940   F42F             ;-----------------------------------------------------------------------
+0941   F42F             ;
+0942   F42F A2 0C       THINK   LDX     #$0C         ;STATE = $C
+0943   F431 86 24               STX     STATE
+0944   F433 86 28               STX     BESTVL       ;clear best value
+0945   F435 86 27               STX     BESTV
+0946   F437 A2 14               LDX     #$14         ;generate the moves of the
+0947   F439 20 74 F6            JSR     GNMX         ;position now (counts P...)
+0948   F43C             ;
+0949   F43C A2 04               LDX     #$04         ;STATE = 4
+0950   F43E 86 24               STX     STATE
+0951   F440 A9 FF               LDA     #$FF
+0952   F442 A2 05               LDX     #$05         ;no castling squares known
+0953   F444 95 6A       CSQCLR  STA     CSQ3,X
+0954   F446 CA                  DEX
+0955   F447 10 FB               BPL     CSQCLR
+0956   F449 85 81               STA     PROMP        ;no promotion threat
+0957   F44B 20 72 F6            JSR     GNMZ         ;generate and test all moves
+0958   F44E             ;
+0959   F44E             ;  The best move is found (also entered from PUSH with a mate)
+0960   F44E             ;
+0961   F44E A5 78       BESTMV  LDA     LEDS         ;check LED on if the best
+0962   F450 29 F7               AND     #$F7         ;move gives check
+0963   F452 A6 79               LDX     CHECKV
+0964   F454 EC 30 FE            CPX     POINTS
+0965   F457 F0 02               BEQ     BMV1
+0966   F459 D0 02               BNE     BMV2
+0967   F45B 09 08       BMV1    ORA     #$08
+0968   F45D 85 78       BMV2    STA     LEDS
+0969   F45F A6 27               LDX     BESTV        ;get best move
+0970   F461 E0 0F               CPX     #$0F         ;if none
+0971   F463 B0 23               BCS     BMV4
+0972   F465             ;
+0973   F465             ;  No move: checkmate or stalemate
+0974   F465             ;
+0975   F465 A9 00               LDA     #$00         ;is the king attacked?
+0976   F467 20 00 F6            JSR     ATTACK
+0977   F46A A5 47               LDA     INCHEK
+0978   F46C 30 0F               BMI     BMV3         ;no: stalemate
+0979   F46E A5 78               LDA     LEDS         ;yes: Chessmate is mate,
+0980   F470 09 80               ORA     #$80         ;"Chessmate loses" LED on
+0981   F472 85 78               STA     LEDS
+0982   F474 A5 8B       MATSND  LDA     SNDCNT       ;sound
+0983   F476 20 9F FF            JSR     TONE
+0984   F479 C6 8B               DEC     SNDCNT
+0985   F47B D0 F7               BNE     MATSND
+0986   F47D A9 00       BMV3    LDA     #$00         ;show the king's square
+0987   F47F 85 29               STA     BESTP        ;(king to its own square)
+0988   F481 A5 00               LDA     BOARD
+0989   F483 85 2A               STA     BESTM
+0990   F485 4C 14 F5            JMP     MAKEMV
+0991   F488             ;
+0992   F488             ;  Castling. Chessmate castles when the best move is a quiet move
+0993   F488             ;  (value $80 or $81), it may still castle, and the rooks could go
+0994   F488             ;  to the squares between king and rook (CSQ1-6, set by STRATGY).
+0995   F488             ;
+0996   F488 A5 78       BMV4    LDA     LEDS         ;lose LED off
+0997   F48A 29 7F               AND     #$7F
+0998   F48C 85 78               STA     LEDS
+0999   F48E A5 27               LDA     BESTV
+1000   F490 C9 82               CMP     #$82         ;value $82 or more:
+1001   F492 10 06               BPL     BMV5         ;no castling
+1002   F494 C9 80               CMP     #$80
+1003   F496 30 7C               BMI     MAKEMV
+1004   F498 A5 59               LDA     CASTLE       ;king or board changed?
+1005   F49A 10 78       BMV5    BPL     MAKEMV
+1006   F49C A5 6F               LDA     CSQ1         ;squares 1 and 2 free?
+1007   F49E 30 36               BMI     CST3
+1008   F4A0 A5 6E               LDA     CSQ2
+1009   F4A2 30 32               BMI     CST3
+1010   F4A4 A5 00               LDA     BOARD        ;king on 3 (Chessmate white)?
+1011   F4A6 C9 03               CMP     #$03
+1012   F4A8 F0 17               BEQ     CST1
+1013   F4AA A5 6A               LDA     CSQ3         ;black O-O-O, square 3 free?
+1014   F4AC 30 28               BMI     CST3
+1015   F4AE 85 23               STA     SQUARE       ;rook 2 to square 3 (d8)
+1016   F4B0 A9 04               LDA     #$04
+1017   F4B2 85 22               STA     PIECE
+1018   F4B4 20 CE F7            JSR     MOVE
+1019   F4B7 A9 00               LDA     #$00         ;king to square 2 (c8)
+1020   F4B9 85 29               STA     BESTP
+1021   F4BB A9 02               LDA     #$02
+1022   F4BD 85 2A               STA     BESTM
+1023   F4BF D0 4D               BNE     CSTX
+1024   F4C1             ;
+1025   F4C1 A9 03       CST1    LDA     #$03         ;white O-O
+1026   F4C3 85 22               STA     PIECE        ;rook 1 to square 2 (f1)
+1027   F4C5 A9 02               LDA     #$02
+1028   F4C7 85 23               STA     SQUARE
+1029   F4C9 20 CE F7            JSR     MOVE
+1030   F4CC A9 00               LDA     #$00         ;king to square 1 (g1)
+1031   F4CE 85 29               STA     BESTP
+1032   F4D0 A9 01               LDA     #$01
+1033   F4D2 85 2A               STA     BESTM
+1034   F4D4 D0 38               BNE     CSTX
+1035   F4D6             ;
+1036   F4D6 A5 6D       CST3    LDA     CSQ6         ;squares 5 and 6 free?
+1037   F4D8 30 3A               BMI     MAKEMV
+1038   F4DA A5 6C               LDA     CSQ5
+1039   F4DC 30 36               BMI     MAKEMV
+1040   F4DE A5 00               LDA     BOARD        ;king on 4 (Chessmate black)?
+1041   F4E0 C9 04               CMP     #$04
+1042   F4E2 F0 17               BEQ     CST4
+1043   F4E4 A5 6B               LDA     CSQ4         ;white O-O-O, square 4 free?
+1044   F4E6 30 2C               BMI     MAKEMV
+1045   F4E8 85 23               STA     SQUARE       ;rook 2 to square 4 (d1)
+1046   F4EA A9 04               LDA     #$04
+1047   F4EC 85 22               STA     PIECE
+1048   F4EE 20 CE F7            JSR     MOVE
+1049   F4F1 A9 00               LDA     #$00         ;king to square 5 (c1)
+1050   F4F3 85 29               STA     BESTP
+1051   F4F5 A9 05               LDA     #$05
+1052   F4F7 85 2A               STA     BESTM
+1053   F4F9 D0 13               BNE     CSTX
+1054   F4FB             ;
+1055   F4FB A9 05       CST4    LDA     #$05         ;black O-O
+1056   F4FD 85 23               STA     SQUARE       ;rook 1 to square 5 (f8)
+1057   F4FF A9 03               LDA     #$03
+1058   F501 85 22               STA     PIECE
+1059   F503 20 CE F7            JSR     MOVE
+1060   F506 A9 00               LDA     #$00         ;king to square 6 (g8)
+1061   F508 85 29               STA     BESTP
+1062   F50A A9 06               LDA     #$06
+1063   F50C 85 2A               STA     BESTM
+1064   F50E A5 78       CSTX    LDA     LEDS         ;check LED off
+1065   F510 29 F7               AND     #$F7
+1066   F512 85 78               STA     LEDS
+1067   F514             ;
+1068   F514             ;-----------------------------------------------------------------------
+1069   F514             ;
+1070   F514             ;  MAKEMV: make the move BESTP to BESTM (as Microchess MV2)
+1071   F514             ;
+1072   F514             ;-----------------------------------------------------------------------
+1073   F514             ;
+1074   F514 A6 29       MAKEMV  LDX     BESTP        ;king moves:
+1075   F516 D0 02               BNE     MKM1         ;no castling any more
+1076   F518 86 59               STX     CASTLE
+1077   F51A B5 00       MKM1    LDA     BOARD,X      ;from square
+1078   F51C 85 28               STA     BESTVL
+1079   F51E 86 22               STX     PIECE
+1080   F520 A5 2A               LDA     BESTM
+1081   F522 85 23               STA     SQUARE
+1082   F524 E0 09               CPX     #$09         ;pawn?
+1083   F526 30 24               BMI     MKM3
+1084   F528 C5 5F               CMP     EPSQ         ;en passant:
+1085   F52A D0 0C               BNE     MKM2
+1086   F52C 48                  PHA                  ;first capture the pawn
+1087   F52D 38                  SEC                  ;behind the e.p. square
+1088   F52E E9 10               SBC     #$10
+1089   F530 85 23               STA     SQUARE
+1090   F532 20 CE F7            JSR     MOVE
+1091   F535 68                  PLA
+1092   F536 85 23               STA     SQUARE
+1093   F538 A9 AC       MKM2    LDA     #$AC         ;no en passant square for
+1094   F53A 85 5F               STA     EPSQ         ;the player
+1095   F53C A5 23               LDA     SQUARE       ;double step?
+1096   F53E 38                  SEC
+1097   F53F F5 00               SBC     BOARD,X
+1098   F541 C9 20               CMP     #$20
+1099   F543 D0 07               BNE     MKM3
+1100   F545 A5 23               LDA     SQUARE       ;the square passed is the
+1101   F547 38                  SEC                  ;en passant square for the player
+1102   F548 E9 10               SBC     #$10
+1103   F54A 85 5F               STA     EPSQ
+1104   F54C 20 CE F7    MKM3    JSR     MOVE         ;make the move
+1105   F54F A5 5D               LDA     LASTP1       ;remember the last two moves
+1106   F551 85 5E               STA     LASTP2       ;(to avoid moving back and forth)
+1107   F553 A5 29               LDA     BESTP
+1108   F555 85 5D               STA     LASTP1
+1109   F557 A5 5B               LDA     LASTM1
+1110   F559 85 5C               STA     LASTM2
+1111   F55B A5 2A               LDA     BESTM
+1112   F55D 85 5B               STA     LASTM1
+1113   F55F E6 60               INC     MOVNUM
+1114   F561             ;
+1115   F561             ;  Promotion: a pawn on rank 7 becomes the first captured piece from
+1116   F561             ;  the king on, normally the spare queen.
+1117   F561             ;
+1118   F561 A6 29               LDX     BESTP
+1119   F563 E0 09               CPX     #$09         ;pawn?
+1120   F565 30 19               BMI     SHOWMV
+1121   F567 A5 2A               LDA     BESTM        ;to rank 7?
+1122   F569 29 70               AND     #$70
+1123   F56B C9 70               CMP     #$70
+1124   F56D D0 11               BNE     SHOWMV
+1125   F56F A9 CC               LDA     #$CC         ;remove the pawn
+1126   F571 95 00               STA     BOARD,X
+1127   F573 A2 00               LDX     #$00         ;find a free piece
+1128   F575 B5 00       MKPRM1  LDA     BOARD,X
+1129   F577 30 03               BMI     MKPRM2
+1130   F579 E8                  INX
+1131   F57A D0 F9               BNE     MKPRM1
+1132   F57C A5 2A       MKPRM2  LDA     BESTM        ;put it on the square
+1133   F57E 95 00               STA     BOARD,X
+1134   F580             ;
+1135   F580             ;  Show the move, play it as sounds and record it
+1136   F580             ;
+1137   F580 A9 00       SHOWMV  LDA     #$00
+1138   F582 85 84               STA     DIS2
+1139   F584 A5 28               LDA     BESTVL       ;from square
+1140   F586 20 ED F5            JSR     RECORD
+1141   F589 20 D9 F5            JSR     SQTOD
+1142   F58C 85 83               STA     DIS1
+1143   F58E 20 26 FF            JSR     PLAYBT       ;sound
+1144   F591 A5 2A               LDA     BESTM        ;to square
+1145   F593 20 ED F5            JSR     RECORD
+1146   F596 20 D9 F5            JSR     SQTOD
+1147   F599 85 84               STA     DIS2
+1148   F59B 20 26 FF            JSR     PLAYBT       ;sound
+1149   F59E A9 00               LDA     #$00         ;start the player's clock
+1150   F5A0 24 56               BIT     SIDE
+1151   F5A2 70 02               BVS     SHMV1
+1152   F5A4 A9 01               LDA     #$01
+1153   F5A6 85 7E       SHMV1   STA     CLKSEL
+1154   F5A8             ;
+1155   F5A8             ;  Check: beep, then see if the player has any legal move left
+1156   F5A8             ;
+1157   F5A8 A5 78               LDA     LEDS         ;check?
+1158   F5AA 29 08               AND     #$08
+1159   F5AC F0 28               BEQ     SHMVX
+1160   F5AE C6 8B               DEC     SNDCNT       ;yes: beep beep
+1161   F5B0 20 95 FF    SHMV2   JSR     BEEP
+1162   F5B3 46 8B               LSR     SNDCNT
+1163   F5B5 D0 F9               BNE     SHMV2
+1164   F5B7 A5 86               LDA     CKHI         ;count the player's legal replies
+1165   F5B9 48                  PHA                  ;in PMOB (STATE $C, check test on)
+1166   F5BA 85 3C               STA     PMOB
+1167   F5BC A2 0C               LDX     #$0C
+1168   F5BE 86 24               STX     STATE
+1169   F5C0 E8                  INX
+1170   F5C1 86 86               STX     CKHI
+1171   F5C3 20 A8 F7            JSR     GENRM
+1172   F5C6 68                  PLA
+1173   F5C7 85 86               STA     CKHI
+1174   F5C9 C5 3C               CMP     PMOB         ;no legal reply:
+1175   F5CB D0 09               BNE     SHMVX
+1176   F5CD A2 20               LDX     #$20         ;checkmate, play a tune
+1177   F5CF 8A          MATE1   TXA
+1178   F5D0 20 17 FF            JSR     TUNE
+1179   F5D3 CA                  DEX
+1180   F5D4 D0 F9               BNE     MATE1
+1181   F5D6 4C 4C F0    SHMVX   JMP     CHESS        ;wait for the player
+1182   F5D9             ;
+1183   F5D9             ;  SQTOD: square to display form (file, rank 1-8)
+1184   F5D9             ;
+1185   F5D9 45 56       SQTOD   EOR     SIDE         ;as the player sees it
+1186   F5DB 18                  CLC
+1187   F5DC 69 11               ADC     #$11         ;1-8
+1188   F5DE             ;
+1189   F5DE             ;  SWAPN: exchange the nibbles of A
+1190   F5DE             ;
+1191   F5DE 48          SWAPN   PHA
+1192   F5DF 4A                  LSR     A
+1193   F5E0 4A                  LSR     A
+1194   F5E1 4A                  LSR     A
+1195   F5E2 4A                  LSR     A
+1196   F5E3 85 69               STA     TEMP
+1197   F5E5 68                  PLA
+1198   F5E6 0A                  ASL     A
+1199   F5E7 0A                  ASL     A
+1200   F5E8 0A                  ASL     A
+1201   F5E9 0A                  ASL     A
+1202   F5EA 05 69               ORA     TEMP
+1203   F5EC 60                  RTS
+1204   F5ED             ;
+1205   F5ED             ;  RECORD: add square A to the game record in RRIOT RAM. After 32
+1206   F5ED             ;  bytes (16 half moves) the book is switched off and the record
+1207   F5ED             ;  wraps around (it is then used to find repeated moves).
+1208   F5ED             ;
+1209   F5ED A4 75       RECORD  LDY     RECPTR
+1210   F5EF 99 80 8B            STA     RSRAM,Y
+1211   F5F2 C8                  INY
+1212   F5F3 C0 20               CPY     #$20         ;full?
+1213   F5F5 30 06               BMI     REC1
+1214   F5F7 A0 F0               LDY     #$F0         ;book off
+1215   F5F9 84 74               STY     BOOKST
+1216   F5FB A0 00               LDY     #$00         ;wrap
+1217   F5FD 84 75       REC1    STY     RECPTR
+1218   F5FF 60                  RTS
+1219   F600             ;
+1220   F600             ;***********************************************************************
+1221   F600             ;
+1222   F600             ;  ATTACK: is the square of piece A (side to move) attacked by the
+1223   F600             ;  other side? Result in INCHEK: 0 = attacked, negative = safe.
+1224   F600             ;  (new in Chessmate, much faster than the Microchess CHKCHK that
+1225   F600             ;  generates all replies)
+1226   F600             ;
+1227   F600             ;  Look from the square in all 16 directions one step (STATE $F8:
+1228   F600             ;  king, pawn and knight attacks) and along the 8 lines (STATE $F9:
+1229   F600             ;  queen, rook and bishop). JANUS calls ATTCHK for every capture.
+1230   F600             ;
+1231   F600             ;***********************************************************************
+1232   F600             ;
+1233   F600 85 22       ATTACK  STA     PIECE
+1234   F602 20 A1 F7            JSR     RESET        ;square of the piece
+1235   F605 A9 F8               LDA     #$F8         ;STATE $F8
+1236   F607 85 24               STA     STATE
+1237   F609 85 47               STA     INCHEK       ;not attacked
+1238   F60B A2 10               LDX     #$10         ;16 directions
+1239   F60D 86 48               STX     MOVEN
+1240   F60F 20 1A F7    ATT1    JSR     SNGMV        ;one step
+1241   F612 D0 FB               BNE     ATT1
+1242   F614 A5 47               LDA     INCHEK       ;attacked?
+1243   F616 10 0D               BPL     ATT3
+1244   F618 A9 F9               LDA     #$F9         ;STATE $F9
+1245   F61A 85 24               STA     STATE
+1246   F61C A9 08               LDA     #$08         ;8 lines
+1247   F61E 85 48               STA     MOVEN
+1248   F620 20 2A F7    ATT2    JSR     LINE
+1249   F623 D0 FB               BNE     ATT2
+1250   F625 60          ATT3    RTS
+1251   F626             ;
+1252   F626             ;  ATTCHK: a piece CAPT was found, does it attack in direction MOVEN?
+1253   F626             ;
+1254   F626 E0 F9       ATTCHK  CPX     #$F9         ;lines?
+1255   F628 F0 26               BEQ     ATTLIN
+1256   F62A A6 70               LDX     CAPT         ;single steps:
+1257   F62C A5 48               LDA     MOVEN
+1258   F62E C9 09               CMP     #$09         ;knight directions 9-16
+1259   F630 10 11               BPL     ATTKN
+1260   F632 E0 11               CPX     #BK          ;king attacks
+1261   F634 F0 15               BEQ     ATTYES
+1262   F636 E0 1A               CPX     #BKP         ;pawn?
+1263   F638 30 08               BMI     ATTNO
+1264   F63A C9 06               CMP     #$06         ;pawns attack diagonally
+1265   F63C F0 0D               BEQ     ATTYES       ;(directions 5 and 6)
+1266   F63E C9 05               CMP     #$05
+1267   F640 F0 09               BEQ     ATTYES
+1268   F642 60          ATTNO   RTS
+1269   F643             ;
+1270   F643 E0 18       ATTKN   CPX     #BK+7        ;knights attack
+1271   F645 F0 04               BEQ     ATTYES
+1272   F647 E0 19               CPX     #BK+8
+1273   F649 D0 1D               BNE     ATTNO2
+1274   F64B A9 00       ATTYES  LDA     #$00         ;attacked!
+1275   F64D 85 47               STA     INCHEK
+1276   F64F 60                  RTS
+1277   F650             ;
+1278   F650 A5 48       ATTLIN  LDA     MOVEN        ;lines:
+1279   F652 A6 70               LDX     CAPT
+1280   F654 E0 12               CPX     #BK+1        ;queens attack on all lines
+1281   F656 F0 F3               BEQ     ATTYES
+1282   F658 E0 13               CPX     #BK+2
+1283   F65A F0 EF               BEQ     ATTYES
+1284   F65C C9 05               CMP     #$05         ;diagonals 5-8?
+1285   F65E 10 09               BPL     ATTBI
+1286   F660 E0 14               CPX     #BK+3        ;rooks attack on lines 1-4
+1287   F662 F0 E7               BEQ     ATTYES
+1288   F664 E0 15               CPX     #BK+4
+1289   F666 F0 E3               BEQ     ATTYES
+1290   F668 60          ATTNO2  RTS
+1291   F669             ;
+1292   F669 E0 16       ATTBI   CPX     #BK+5        ;bishops attack on diagonals
+1293   F66B F0 DE               BEQ     ATTYES
+1294   F66D E0 17               CPX     #BK+6
+1295   F66F F0 DA               BEQ     ATTYES
+1296   F671 60                  RTS
+1297   F672             ;
+1298   F672             ;***********************************************************************
+1299   F672             ;
+1300   F672             ;  GENERATE ALL MOVES FOR ONE SIDE, CALL JANUS AFTER EACH ONE FOR
+1301   F672             ;  THE NEXT STEP (as Microchess, 17 pieces)
+1302   F672             ;
+1303   F672             ;***********************************************************************
+1304   F672             ;
+1305   F672 A2 10       GNMZ    LDX     #$10         ;clear
+1306   F674 A9 00       GNMX    LDA     #$00         ;counters
+1307   F676 95 2B       CLEAR   STA     COUNT,X
+1308   F678 CA                  DEX
+1309   F679 10 FB               BPL     CLEAR
+1310   F67B             ;
+1311   F67B A9 11       GNM     LDA     #$11         ;set up
+1312   F67D 85 22               STA     PIECE        ;piece
+1313   F67F C6 22       NEWP    DEC     PIECE        ;new piece
+1314   F681 10 01               BPL     NEX          ;all done?
+1315   F683 60                  RTS                  ;-yes
+1316   F684             ;
+1317   F684 20 A1 F7    NEX     JSR     RESET        ;ready
+1318   F687 A4 22               LDY     PIECE        ;get piece
+1319   F689 A2 08               LDX     #$08
+1320   F68B 86 48               STX     MOVEN        ;common start
+1321   F68D C0 09               CPY     #$09         ;what is it?
+1322   F68F 10 45               BPL     PAWN         ;pawn
+1323   F691 C0 07               CPY     #$07
+1324   F693 10 32               BPL     KNIGHT       ;knight
+1325   F695 C0 05               CPY     #$05
+1326   F697 10 23               BPL     BISHOP       ;bishop
+1327   F699 C0 02               CPY     #$02
+1328   F69B F0 0D               BEQ     QUEEN        ;queen
+1329   F69D 10 12               BPL     ROOK         ;rook
+1330   F69F C0 01               CPY     #$01
+1331   F6A1 F0 07               BEQ     QUEEN        ;spare queen
+1332   F6A3             ;
+1333   F6A3 20 1A F7    KING    JSR     SNGMV        ;must be king!
+1334   F6A6 D0 FB               BNE     KING         ;moves
+1335   F6A8 F0 D5               BEQ     NEWP         ;8 to 1
+1336   F6AA 20 2A F7    QUEEN   JSR     LINE
+1337   F6AD D0 FB               BNE     QUEEN        ;moves
+1338   F6AF F0 CE               BEQ     NEWP         ;8 to 1
+1339   F6B1             ;
+1340   F6B1 A2 04       ROOK    LDX     #$04
+1341   F6B3 86 48               STX     MOVEN        ;moves
+1342   F6B5 20 2A F7    AGNR    JSR     LINE         ;4 to 1
+1343   F6B8 D0 FB               BNE     AGNR
+1344   F6BA F0 C3               BEQ     NEWP
+1345   F6BC             ;
+1346   F6BC 20 2A F7    BISHOP  JSR     LINE
+1347   F6BF A5 48               LDA     MOVEN        ;moves
+1348   F6C1 C9 04               CMP     #$04         ;8 to 5
+1349   F6C3 D0 F7               BNE     BISHOP
+1350   F6C5 F0 B8               BEQ     NEWP
+1351   F6C7             ;
+1352   F6C7 A2 10       KNIGHT  LDX     #$10
+1353   F6C9 86 48               STX     MOVEN        ;moves
+1354   F6CB 20 1A F7    AGNN    JSR     SNGMV        ;16 to 9
+1355   F6CE A5 48               LDA     MOVEN
+1356   F6D0 C9 08               CMP     #$08
+1357   F6D2 D0 F7               BNE     AGNN
+1358   F6D4 F0 A9               BEQ     NEWP
+1359   F6D6             ;
+1360   F6D6 20 DC F6    PAWN    JSR     PAWNMV
+1361   F6D9 4C 7F F6            JMP     NEWP
+1362   F6DC             ;
+1363   F6DC             ;  PAWNMV: pawn moves, captures and en passant
+1364   F6DC             ;
+1365   F6DC A2 06       PAWNMV  LDX     #$06
+1366   F6DE 86 48               STX     MOVEN
+1367   F6E0 20 40 F7    P1      JSR     CMOVE        ;right cap?
+1368   F6E3 30 13               BMI     P2           ;illegal
+1369   F6E5 70 0C               BVS     P1A          ;capture: yes
+1370   F6E7 A6 24               LDX     STATE        ;no capture: en passant?
+1371   F6E9 E0 04               CPX     #$04         ;(only for Chessmate's own
+1372   F6EB D0 0B               BNE     P2           ;moves, STATE 4)
+1373   F6ED A5 23               LDA     SQUARE
+1374   F6EF C5 5F               CMP     EPSQ
+1375   F6F1 D0 05               BNE     P2
+1376   F6F3 08          P1A     PHP
+1377   F6F4 20 FA F7            JSR     JANUS        ;yes
+1378   F6F7 28                  PLP
+1379   F6F8 20 A1 F7    P2      JSR     RESET
+1380   F6FB C6 48               DEC     MOVEN        ;left cap?
+1381   F6FD A5 48               LDA     MOVEN
+1382   F6FF C9 05               CMP     #$05
+1383   F701 F0 DD               BEQ     P1
+1384   F703 20 40 F7    P3      JSR     CMOVE        ;ahead
+1385   F706 70 11               BVS     P4           ;illegal
+1386   F708 B0 07               BCS     P3A          ;in check: no move, but
+1387   F70A 30 0D               BMI     P4           ;try the double step
+1388   F70C 08                  PHP
+1389   F70D 20 FA F7            JSR     JANUS
+1390   F710 28                  PLP
+1391   F711 A5 23       P3A     LDA     SQUARE       ;gets to
+1392   F713 29 F0               AND     #$F0         ;3rd rank?
+1393   F715 C9 20               CMP     #$20
+1394   F717 F0 EA               BEQ     P3           ;do double
+1395   F719 60          P4      RTS
+1396   F71A             ;
+1397   F71A             ;  SNGMV: calculate single step moves for K,N
+1398   F71A             ;
+1399   F71A 20 40 F7    SNGMV   JSR     CMOVE        ;calc move
+1400   F71D 30 05               BMI     ILL1         ;-if legal
+1401   F71F 08                  PHP
+1402   F720 20 FA F7            JSR     JANUS        ;-evaluate
+1403   F723 28                  PLP
+1404   F724 20 A1 F7    ILL1    JSR     RESET
+1405   F727 C6 48               DEC     MOVEN
+1406   F729 60                  RTS
+1407   F72A             ;
+1408   F72A             ;  LINE: calculate all moves down a straight line for Q,B,R
+1409   F72A             ;
+1410   F72A 20 40 F7    LINE    JSR     CMOVE        ;calc move
+1411   F72D 90 02               BCC     OVL          ;no chk
+1412   F72F 50 F9               BVC     LINE         ;nocap
+1413   F731 30 07       OVL     BMI     ILL          ;return
+1414   F733 08                  PHP
+1415   F734 20 FA F7            JSR     JANUS        ;evaluate posn
+1416   F737 28                  PLP
+1417   F738 50 F0               BVC     LINE         ;not a cap
+1418   F73A 20 A1 F7    ILL     JSR     RESET        ;line stopped
+1419   F73D C6 48               DEC     MOVEN        ;next dir
+1420   F73F 60                  RTS
+1421   F740             ;
+1422   F740             ;***********************************************************************
+1423   F740             ;
+1424   F740             ;  CMOVE calculates the to square using SQUARE and the move table,
+1425   F740             ;  flags set as follows:
+1426   F740             ;    N - illegal move
+1427   F740             ;    V - capture (legal unless in check)
+1428   F740             ;    C - illegal because of check
+1429   F740             ;  [my thanks to Jim Butterfield who wrote this more efficient
+1430   F740             ;   version of CMOVE]
+1431   F740             ;  Chessmate: the check test uses ATTACK and is only done when
+1432   F740             ;  CKLO <= STATE < CKHI (depends on the level).
+1433   F740             ;
+1434   F740             ;***********************************************************************
+1435   F740             ;
+1436   F740 A5 23       CMOVE   LDA     SQUARE       ;get square
+1437   F742 A6 48               LDX     MOVEN        ;move pointer
+1438   F744 18                  CLC
+1439   F745 7D 41 FE            ADC     MOVEX,X      ;move list
+1440   F748 85 23               STA     SQUARE       ;new pos'n
+1441   F74A 29 88               AND     #$88
+1442   F74C D0 4E               BNE     ILLEGAL      ;off board
+1443   F74E A5 23               LDA     SQUARE
+1444   F750             ;
+1445   F750 A2 22               LDX     #$22
+1446   F752 CA          LOOP    DEX                  ;is to
+1447   F753 30 10               BMI     NO           ;square
+1448   F755 D5 00               CMP     BOARD,X      ;occupied?
+1449   F757 D0 F9               BNE     LOOP
+1450   F759             ;
+1451   F759 E0 11               CPX     #BK          ;by self?
+1452   F75B 30 36               BMI     OWNPC
+1453   F75D             ;
+1454   F75D 86 70               STX     CAPT         ;captured piece
+1455   F75F A9 7F               LDA     #$7F         ;must be cap!
+1456   F761 69 01               ADC     #$01         ;set V flag
+1457   F763 70 01               BVS     SPX          ;(JMP)
+1458   F765             ;
+1459   F765 B8          NO      CLV                  ;no capture
+1460   F766             ;
+1461   F766 A5 24       SPX     LDA     STATE        ;should we
+1462   F768 C5 85               CMP     CKLO         ;do the
+1463   F76A 30 23               BMI     RETL         ;check check?
+1464   F76C C5 86               CMP     CKHI
+1465   F76E 10 1F               BPL     RETL
+1466   F770             ;
+1467   F770             ;  CHKCHK: make the move and see if the own king is attacked
+1468   F770             ;
+1469   F770 48          CHKCHK  PHA                  ;state
+1470   F771 08                  PHP
+1471   F772 A5 70               LDA     CAPT
+1472   F774 48                  PHA
+1473   F775 20 CE F7            JSR     MOVE         ;make the move
+1474   F778 A9 00               LDA     #$00         ;is the king attacked?
+1475   F77A 20 00 F6            JSR     ATTACK
+1476   F77D 20 B4 F7            JSR     UMOVE        ;unmake the move
+1477   F780 68                  PLA
+1478   F781 85 70               STA     CAPT
+1479   F783 28                  PLP
+1480   F784 68                  PLA
+1481   F785 85 24               STA     STATE
+1482   F787 A5 47               LDA     INCHEK
+1483   F789 30 04               BMI     RETL         ;no - safe
+1484   F78B 38                  SEC                  ;yes - in chk
+1485   F78C A9 FF               LDA     #$FF
+1486   F78E 60                  RTS
+1487   F78F             ;
+1488   F78F 18          RETL    CLC                  ;legal
+1489   F790 A9 00               LDA     #$00         ;return
+1490   F792 60                  RTS
+1491   F793             ;
+1492   F793             ;  Own piece on the to square: count it as defended (STATE 4, 8, $C)
+1493   F793             ;
+1494   F793 8A          OWNPC   TXA
+1495   F794 A6 24               LDX     STATE
+1496   F796 E0 04               CPX     #$04
+1497   F798 30 02               BMI     ILLEGAL
+1498   F79A F6 33               INC     DEF,X
+1499   F79C             ;
+1500   F79C A9 FF       ILLEGAL LDA     #$FF
+1501   F79E 18                  CLC                  ;illegal
+1502   F79F B8                  CLV                  ;return
+1503   F7A0 60                  RTS
+1504   F7A1             ;
+1505   F7A1             ;  RESET: replace piece on correct square
+1506   F7A1             ;
+1507   F7A1 A6 22       RESET   LDX     PIECE        ;get logat
+1508   F7A3 B5 00               LDA     BOARD,X      ;for piece
+1509   F7A5 85 23               STA     SQUARE       ;from board
+1510   F7A7 60                  RTS
+1511   F7A8             ;
+1512   F7A8             ;  GENRM: make the move, generate the replies, unmake the move
+1513   F7A8             ;
+1514   F7A8 20 CE F7    GENRM   JSR     MOVE         ;make move
+1515   F7AB 20 F0 F2            JSR     REVERSE      ;reverse board
+1516   F7AE 20 7B F6            JSR     GNM          ;generate moves
+1517   F7B1 20 F0 F2            JSR     REVERSE      ;reverse back
+1518   F7B4             ;
+1519   F7B4             ;  UMOVE: routine to unmake a move made by MOVE
+1520   F7B4             ;
+1521   F7B4 BA          UMOVE   TSX                  ;unmake move
+1522   F7B5 86 49               STX     SP1
+1523   F7B7 A6 61               LDX     SP2          ;exchange
+1524   F7B9 9A                  TXS                  ;stacks
+1525   F7BA 68                  PLA                  ;moven
+1526   F7BB 85 48               STA     MOVEN
+1527   F7BD 68                  PLA                  ;captured
+1528   F7BE 85 22               STA     PIECE        ;piece
+1529   F7C0 AA                  TAX
+1530   F7C1 68                  PLA                  ;from square
+1531   F7C2 95 00               STA     BOARD,X
+1532   F7C4 68                  PLA                  ;piece
+1533   F7C5 AA                  TAX
+1534   F7C6 68                  PLA                  ;to square
+1535   F7C7 85 23               STA     SQUARE
+1536   F7C9 95 00               STA     BOARD,X
+1537   F7CB 4C F3 F7            JMP     STRV
+1538   F7CE             ;
+1539   F7CE             ;  MOVE: this routine moves PIECE to SQUARE, parameters are saved
+1540   F7CE             ;  in a stack to unmake the move later
+1541   F7CE             ;
+1542   F7CE BA          MOVE    TSX
+1543   F7CF 86 49               STX     SP1          ;switch
+1544   F7D1 A6 61               LDX     SP2          ;stacks
+1545   F7D3 9A                  TXS
+1546   F7D4 A5 23               LDA     SQUARE
+1547   F7D6 48                  PHA                  ;to square
+1548   F7D7 A8                  TAY
+1549   F7D8 A2 21               LDX     #$21
+1550   F7DA D5 00       CHECK   CMP     BOARD,X      ;check for
+1551   F7DC F0 03               BEQ     TAKE         ;capture
+1552   F7DE CA                  DEX
+1553   F7DF 10 F9               BPL     CHECK
+1554   F7E1 A9 CC       TAKE    LDA     #$CC
+1555   F7E3 95 00               STA     BOARD,X
+1556   F7E5 8A                  TXA                  ;captured
+1557   F7E6 48                  PHA                  ;piece
+1558   F7E7 A6 22               LDX     PIECE
+1559   F7E9 B5 00               LDA     BOARD,X
+1560   F7EB 94 00               STY     BOARD,X      ;from
+1561   F7ED 48                  PHA                  ;square
+1562   F7EE 8A                  TXA
+1563   F7EF 48                  PHA                  ;piece
+1564   F7F0 A5 48               LDA     MOVEN
+1565   F7F2 48                  PHA                  ;moven
+1566   F7F3 BA          STRV    TSX
+1567   F7F4 86 61               STX     SP2          ;switch
+1568   F7F6 A6 49               LDX     SP1          ;stacks
+1569   F7F8 9A                  TXS                  ;back
+1570   F7F9 60                  RTS
+1571   F7FA             ;
+1572   F7FA             ;***********************************************************************
+1573   F7FA             ;
+1574   F7FA             ;  JANUS directs the analysis by determining what should occur after
+1575   F7FA             ;  each move generated by GNM. X = STATE:
+1576   F7FA             ;
+1577   F7FA             ;    3    check the player's move (count it in LEGAL)
+1578   F7FA             ;    5-7  mate in two search (see STRATGY)
+1579   F7FA             ;    0,4,8,$C  count mobility and captures (as Microchess)
+1580   F7FA             ;    $FF-$FB   exchange tree (TREE)
+1581   F7FA             ;    $F8,$F9   ATTACK test
+1582   F7FA             ;
+1583   F7FA             ;***********************************************************************
+1584   F7FA             ;
+1585   F7FA A6 24       JANUS   LDX     STATE
+1586   F7FC E0 03               CPX     #$03         ;STATE 3: player's move
+1587   F7FE D0 11               BNE     JAN5
+1588   F800 A5 23               LDA     SQUARE       ;same to square
+1589   F802 C5 84               CMP     DIS2
+1590   F804 D0 0A               BNE     JAN3X
+1591   F806 A6 22               LDX     PIECE        ;and from square?
+1592   F808 B5 00               LDA     BOARD,X
+1593   F80A C5 83               CMP     DIS1
+1594   F80C D0 02               BNE     JAN3X
+1595   F80E E6 57               INC     LEGAL        ;found
+1596   F810 60          JAN3X   RTS
+1597   F811             ;
+1598   F811             ;  STATE 5: an opponent reply. Can Chessmate mate after it?
+1599   F811             ;
+1600   F811 E0 05       JAN5    CPX     #$05
+1601   F813 D0 12               BNE     JAN6
+1602   F815 86 4A               STX     MATEF        ;5: no mate found
+1603   F817 E6 24               INC     STATE        ;try all moves of Chessmate
+1604   F819 20 A8 F7            JSR     GENRM        ;with STATE 6
+1605   F81C C6 24               DEC     STATE
+1606   F81E A5 4A               LDA     MATEF        ;keep the largest: one reply
+1607   F820 C5 4C               CMP     MATE2        ;without mate is enough
+1608   F822 30 34               BMI     JAN6X
+1609   F824 85 4C               STA     MATE2
+1610   F826 60                  RTS
+1611   F827             ;
+1612   F827             ;  STATE 6: a Chessmate move. Has the opponent any reply?
+1613   F827             ;
+1614   F827 E0 06       JAN6    CPX     #$06
+1615   F829 D0 2E               BNE     JAN7
+1616   F82B A9 FF               LDA     #$FF         ;no reply
+1617   F82D 85 4B               STA     REPLY
+1618   F82F E6 24               INC     STATE        ;opponent moves with STATE 7
+1619   F831 20 A8 F7            JSR     GENRM
+1620   F834 C6 24               DEC     STATE
+1621   F836 A5 4B               LDA     REPLY        ;a reply found: no mate
+1622   F838 10 1E               BPL     JAN6X
+1623   F83A 20 CE F7            JSR     MOVE         ;no reply: is it check?
+1624   F83D A9 08               LDA     #$08         ;see if Chessmate can
+1625   F83F 85 24               STA     STATE        ;capture the king
+1626   F841 85 39               STA     WMAXC
+1627   F843 20 7B F6            JSR     GNM
+1628   F846 20 B4 F7            JSR     UMOVE
+1629   F849 A9 06               LDA     #$06
+1630   F84B 85 24               STA     STATE
+1631   F84D A5 39               LDA     WMAXC
+1632   F84F CD 30 FE            CMP     POINTS       ;king capture: mate!
+1633   F852 D0 04               BNE     JAN6X
+1634   F854 A9 FF               LDA     #$FF
+1635   F856 85 4A               STA     MATEF
+1636   F858 60          JAN6X   RTS
+1637   F859             ;
+1638   F859             ;  STATE 7: the opponent has a reply. Stop the move generation:
+1639   F859             ;  remove PHP and the return addresses to SNGMV/LINE/PAWNMV and
+1640   F859             ;  JANUS from the stack and return from GNM.
+1641   F859             ;
+1642   F859 E0 07       JAN7    CPX     #$07
+1643   F85B D0 08               BNE     NOCOUNT
+1644   F85D E6 4B               INC     REPLY
+1645   F85F 68                  PLA
+1646   F860 68                  PLA
+1647   F861 68                  PLA
+1648   F862 68                  PLA
+1649   F863 68                  PLA
+1650   F864 60                  RTS
+1651   F865             ;
+1652   F865 E0 FF       NOCOUNT CPX     #$FF         ;STATE $FF
+1653   F867 F0 67               BEQ     TRFF
+1654   F869 10 03               BPL     COUNTS       ;0, 4, 8, $C
+1655   F86B 4C F6 F8            JMP     TRNEG        ;other negative states
+1656   F86E             ;
+1657   F86E             ;  This routine counts occurrences, it depends upon STATE to index
+1658   F86E             ;  the correct counters
+1659   F86E             ;
+1660   F86E F6 30       COUNTS  INC     MOB,X        ;mobility
+1661   F870 A5 22               LDA     PIECE        ;+ queens
+1662   F872 C9 02               CMP     #$02         ;for two
+1663   F874 F0 04               BEQ     CNTQ
+1664   F876 C9 01               CMP     #$01
+1665   F878 D0 02               BNE     NOQ
+1666   F87A F6 30       CNTQ    INC     MOB,X
+1667   F87C             ;
+1668   F87C 50 12       NOQ     BVC     NOCAP
+1669   F87E A4 70               LDY     CAPT         ;calculate
+1670   F880 B9 1F FE            LDA     POINTS-BK,Y  ;points captured
+1671   F883 D5 31               CMP     MAXC,X       ;by this move
+1672   F885 90 02               BCC     LESS         ;save if
+1673   F887 95 31               STA     MAXC,X       ;best this state
+1674   F889             ;
+1675   F889 18          LESS    CLC
+1676   F88A 08                  PHP                  ;add to
+1677   F88B 75 32               ADC     CC,X         ;capture
+1678   F88D 95 32               STA     CC,X         ;counts
+1679   F88F 28                  PLP
+1680   F890             ;
+1681   F890 E0 04       NOCAP   CPX     #$04
+1682   F892 F0 1B               BEQ     ON4
+1683   F894 30 01               BMI     TREE0        ;(=00 only)
+1684   F896 60                  RTS
+1685   F897             ;
+1686   F897             ;  STATE 0 (opponent's reply): can an opponent pawn promote?
+1687   F897             ;
+1688   F897 A5 22       TREE0   LDA     PIECE        ;pawn?
+1689   F899 C9 09               CMP     #$09
+1690   F89B 30 10               BMI     TREE0A
+1691   F89D A5 23               LDA     SQUARE       ;to rank 7?
+1692   F89F 29 70               AND     #$70
+1693   F8A1 C9 70               CMP     #$70
+1694   F8A3 D0 08               BNE     TREE0A
+1695   F8A5 A5 22               LDA     PIECE        ;yes: remember it
+1696   F8A7 85 81               STA     PROMP
+1697   F8A9 A5 23               LDA     SQUARE
+1698   F8AB 85 82               STA     PROMS
+1699   F8AD D0 54       TREE0A  BNE     TREE         ;(JMP)
+1700   F8AF             ;
+1701   F8AF             ;  Generate further moves for count and analysis
+1702   F8AF             ;
+1703   F8AF A5 35       ON4     LDA     XMAXC        ;save actual
+1704   F8B1 85 40               STA     WCAP0        ;capture
+1705   F8B3 A9 00               LDA     #$00         ;STATE=0
+1706   F8B5 85 24               STA     STATE
+1707   F8B7 20 CE F7            JSR     MOVE         ;generate
+1708   F8BA 20 F0 F2            JSR     REVERSE      ;immediate
+1709   F8BD 20 72 F6            JSR     GNMZ         ;reply moves
+1710   F8C0 20 F0 F2            JSR     REVERSE
+1711   F8C3             ;
+1712   F8C3 A9 08               LDA     #$08         ;STATE=8
+1713   F8C5 85 24               STA     STATE        ;generate
+1714   F8C7 20 7B F6            JSR     GNM          ;continuation
+1715   F8CA 20 B4 F7            JSR     UMOVE        ;moves
+1716   F8CD             ;
+1717   F8CD 4C 9C F9            JMP     STRATGY      ;final evaluation
+1718   F8D0             ;
+1719   F8D0             ;-----------------------------------------------------------------------
+1720   F8D0             ;
+1721   F8D0             ;  Exchange tree. If a piece has been captured by a trial move,
+1722   F8D0             ;  generate replies & evaluate the exchange gain/loss.
+1723   F8D0             ;  STATE goes 0, $FF, $FE ... down to DEPTH (level dependent).
+1724   F8D0             ;  TSUM,X / TBEST,X hold the minimax values per level.
+1725   F8D0             ;
+1726   F8D0             ;-----------------------------------------------------------------------
+1727   F8D0             ;
+1728   F8D0             ;  STATE $FF: Chessmate's answer to an opponent capture
+1729   F8D0             ;
+1730   F8D0             ;  The first answer found decides:
+1731   F8D0             ;  - a quiet king or queen move: follow the opponent's captures after
+1732   F8D0             ;    it, sum them in TGAIN (TFLAG = $80 marks this case)
+1733   F8D0             ;  - nothing was captured (level 8 quiet reply, value 0): one answer
+1734   F8D0             ;    is enough, stop the generation
+1735   F8D0             ;  TCNT stays $FF when there is no legal answer at all (TSAFE = 0)
+1736   F8D0             ;
+1737   F8D0 A9 00       TRFF    LDA     #$00
+1738   F8D2 85 4F               STA     TGAIN
+1739   F8D4 E6 54               INC     TCNT         ;first answer?
+1740   F8D6 D0 10               BNE     TRFF2
+1741   F8D8 A5 22               LDA     PIECE        ;by K or Q: look deeper
+1742   F8DA C9 03               CMP     #$03
+1743   F8DC 30 0D               BMI     TRFF3
+1744   F8DE A4 52               LDY     TLAST        ;nothing was captured:
+1745   F8E0 D0 06               BNE     TRFF2
+1746   F8E2 68                  PLA                  ;stop the generation (as JAN7)
+1747   F8E3 68                  PLA
+1748   F8E4 68                  PLA
+1749   F8E5 68                  PLA
+1750   F8E6 68                  PLA
+1751   F8E7 60                  RTS
+1752   F8E8             ;
+1753   F8E8 70 19       TRFF2   BVS     TREE         ;capture: go deeper
+1754   F8EA 60          TRFFX   RTS
+1755   F8EB             ;
+1756   F8EB A9 80       TRFF3   LDA     #$80         ;capture: go deeper
+1757   F8ED 70 14               BVS     TREE
+1758   F8EF 85 51               STA     TFLAG        ;quiet move: flag it and
+1759   F8F1 A9 00               LDA     #$00         ;go deeper with value 0
+1760   F8F3 C8                  INY                  ;(Y = PIECE+1, not the king)
+1761   F8F4 50 35               BVC     TRVAL        ;(JMP)
+1762   F8F6             ;
+1763   F8F6             ;  STATE $F8, $F9 (ATTACK) and $FE ... $FB
+1764   F8F6             ;
+1765   F8F6 E0 F9       TRNEG   CPX     #$F9
+1766   F8F8 F0 04               BEQ     TRATT
+1767   F8FA E0 F8               CPX     #$F8
+1768   F8FC D0 05               BNE     TREE
+1769   F8FE 50 EA       TRATT   BVC     TRFFX        ;ATTACK: only captures
+1770   F900 4C 26 F6            JMP     ATTCHK
+1771   F903             ;
+1772   F903 A4 70       TREE    LDY     CAPT         ;captured piece
+1773   F905 E4 88               CPX     XSRCH        ;STATE 0 and level 8?
+1774   F907 D0 04               BNE     TREE1
+1775   F909 50 0A               BVC     TRQUIE       ;quiet move
+1776   F90B 70 1B               BVS     TREE2        ;capture
+1777   F90D 50 DB       TREE1   BVC     TRFFX        ;no cap
+1778   F90F C0 1A               CPY     #BKP         ;pawns are not followed
+1779   F911 10 D7               BPL     TRFFX
+1780   F913 30 13               BMI     TREE2
+1781   F915             ;
+1782   F915             ;  Level 8: quiet replies to squares beyond the rank in front of the
+1783   F915             ;  opponent's king are also followed (with value 0)
+1784   F915             ;
+1785   F915 A5 89       TRQUIE  LDA     LEVEL
+1786   F917 C9 07               CMP     #$07
+1787   F919 D0 CF               BNE     TRFFX
+1788   F91B A5 11               LDA     BK
+1789   F91D 38                  SEC
+1790   F91E E9 10               SBC     #$10
+1791   F920 29 70               AND     #$70
+1792   F922 C5 23               CMP     SQUARE
+1793   F924 B0 C4               BCS     TRFFX
+1794   F926 A0 10               LDY     #$10         ;value 0
+1795   F928             ;
+1796   F928 B9 1F FE    TREE2   LDA     POINTS-BK,Y  ;value captured
+1797   F92B 95 2F       TRVAL   STA     BCAP0,X      ;save the capture of this level
+1798   F92D 85 52               STA     TLAST
+1799   F92F E0 FE               CPX     #$FE
+1800   F931 D0 05               BNE     TREE3
+1801   F933 18                  CLC
+1802   F934 65 4F               ADC     TGAIN
+1803   F936 85 4F               STA     TGAIN
+1804   F938 C6 24       TREE3   DEC     STATE        ;next level
+1805   F93A C0 11               CPY     #BK          ;king captured: stop
+1806   F93C F0 37               BEQ     UPTREE
+1807   F93E A6 87               LDX     DEPTH        ;deep enough: stop
+1808   F940 E4 24               CPX     STATE
+1809   F942 F0 31               BEQ     UPTREE
+1810   F944 A6 24               LDX     STATE
+1811   F946 E0 FF               CPX     #$FF
+1812   F948 D0 05               BNE     TREE4
+1813   F94A 86 54               STX     TCNT         ;level $FF: reset counters
+1814   F94C E8                  INX
+1815   F94D 86 51               STX     TFLAG
+1816   F94F 20 A8 F7    TREE4   JSR     GENRM        ;generate further captures
+1817   F952 A6 24               LDX     STATE
+1818   F954 E0 FE               CPX     #$FE
+1819   F956 D0 0C               BNE     TREE5
+1820   F958 A5 51               LDA     TFLAG
+1821   F95A 10 19               BPL     UPTREE
+1822   F95C A5 4F               LDA     TGAIN        ;keep the largest gain
+1823   F95E C5 50               CMP     TMAX
+1824   F960 90 02               BCC     TREE5
+1825   F962 85 50               STA     TMAX
+1826   F964 E0 FF       TREE5   CPX     #$FF
+1827   F966 D0 0D               BNE     UPTREE
+1828   F968 A5 51               LDA     TFLAG        ;threat flag
+1829   F96A 10 02               BPL     TREE6
+1830   F96C 85 8A               STA     TREAT
+1831   F96E A6 54       TREE6   LDX     TCNT         ;no legal answer found:
+1832   F970 10 03               BPL     UPTREE
+1833   F972 E8                  INX                  ;TSAFE = 0
+1834   F973 86 53               STX     TSAFE
+1835   F975             ;
+1836   F975             ;  Back up one level: odd levels take the maximum, even levels the
+1837   F975             ;  minimum of the running sum and the best so far
+1838   F975             ;
+1839   F975 E6 24       UPTREE  INC     STATE
+1840   F977 A5 24               LDA     STATE
+1841   F979 AA                  TAX
+1842   F97A 4A                  LSR     A
+1843   F97B 90 0F               BCC     UPEVEN
+1844   F97D 18                  CLC
+1845   F97E B5 2F               LDA     BCAP0,X
+1846   F980 75 45               ADC     TSUM,X
+1847   F982 D5 46               CMP     TBEST,X
+1848   F984 30 02               BMI     UPODD1
+1849   F986 95 46               STA     TBEST,X
+1850   F988 A9 00       UPODD1  LDA     #$00
+1851   F98A F0 0D               BEQ     UPX
+1852   F98C 38          UPEVEN  SEC
+1853   F98D B5 45               LDA     TSUM,X
+1854   F98F F5 2F               SBC     BCAP0,X
+1855   F991 D5 46               CMP     TBEST,X
+1856   F993 10 02               BPL     UPEV1
+1857   F995 95 46               STA     TBEST,X
+1858   F997 A9 00       UPEV1   LDA     #$00
+1859   F999 95 45       UPX     STA     TSUM,X
+1860   F99B 60                  RTS
+1861   F99C             ;
+1862   F99C             ;***********************************************************************
+1863   F99C             ;
+1864   F99C             ;  STRATGY: assign a value to the move under consideration and keep
+1865   F99C             ;  it if it is the best so far. The value is 16 bits: VALUE (high,
+1866   F99C             ;  $80 = even) decides first, VALUEL (low) holds the fine points.
+1867   F99C             ;  Counts used (see the count table):
+1868   F99C             ;    WCAP0      value captured by the move itself
+1869   F99C             ;    TBEST      result of the exchange on the board
+1870   F99C             ;    Bxxx       opponent's replies after the move (STATE 0)
+1871   F99C             ;    Wxxx       Chessmate's moves after the move (STATE 8)
+1872   F99C             ;    Pxxx       Chessmate's moves before the move (STATE $C)
+1873   F99C             ;
+1874   F99C             ;***********************************************************************
+1875   F99C             ;
+1876   F99C             ;  Continuation of sub STRATGY in Microchess: checks for check or
+1877   F99C             ;  checkmate and assigns value to move
+1878   F99C             ;
+1879   F99C A6 31       STRATGY LDX     BMAXC        ;can opponent cap
+1880   F99E EC 30 FE            CPX     POINTS       ;my king?
+1881   F9A1 D0 07               BNE     NOCHEK
+1882   F9A3 A9 00               LDA     #$00         ;gulp!
+1883   F9A5 85 25               STA     VALUE        ;dumb move!
+1884   F9A7 4C 8B FD            JMP     PUSH
+1885   F9AA             ;
+1886   F9AA A6 30       NOCHEK  LDX     BMOB         ;is opponent
+1887   F9AC D0 0E               BNE     ST1          ;unable to
+1888   F9AE A6 39               LDX     WMAXC        ;move and
+1889   F9B0 EC 30 FE            CPX     POINTS       ;king in ch?
+1890   F9B3 D0 07               BNE     ST1
+1891   F9B5 A9 FF               LDA     #$FF         ;yes! mate
+1892   F9B7 85 25               STA     VALUE
+1893   F9B9 4C 8B FD            JMP     PUSH
+1894   F9BC             ;
+1895   F9BC             ;  En passant capture: the move captures a pawn
+1896   F9BC             ;
+1897   F9BC A5 22       ST1     LDA     PIECE        ;pawn
+1898   F9BE C9 09               CMP     #$09
+1899   F9C0 30 0A               BMI     ST2
+1900   F9C2 A5 23               LDA     SQUARE       ;to the en passant square?
+1901   F9C4 C5 5F               CMP     EPSQ
+1902   F9C6 D0 04               BNE     ST2
+1903   F9C8 A9 01               LDA     #$01         ;value of the pawn (/2)
+1904   F9CA 85 40               STA     WCAP0
+1905   F9CC             ;
+1906   F9CC             ;  Material: VALUE = 2*(WCAP0 + exchange result) + $80
+1907   F9CC             ;
+1908   F9CC A5 40       ST2     LDA     WCAP0
+1909   F9CE 18                  CLC
+1910   F9CF 69 40               ADC     #$40
+1911   F9D1 65 46               ADC     TBEST
+1912   F9D3 0A                  ASL     A
+1913   F9D4 85 25               STA     VALUE
+1914   F9D6 A5 53               LDA     TSAFE        ;an opponent capture leaves
+1915   F9D8 D0 04               BNE     ST3          ;Chessmate without a legal
+1916   F9DA A9 10               LDA     #$10         ;answer: very bad
+1917   F9DC 85 25               STA     VALUE
+1918   F9DE             ;
+1919   F9DE             ;  VALUEL = 2*($20 + WCC + WCAP0 - PCC - value of the piece moved):
+1920   F9DE             ;  attacks after the move against before the move
+1921   F9DE             ;
+1922   F9DE A9 20       ST3     LDA     #$20
+1923   F9E0 18                  CLC
+1924   F9E1 65 3A               ADC     WCC
+1925   F9E3 65 40               ADC     WCAP0
+1926   F9E5 38                  SEC
+1927   F9E6 E5 3E               SBC     PCC
+1928   F9E8 A6 22               LDX     PIECE
+1929   F9EA FD 30 FE            SBC     POINTS,X
+1930   F9ED 0A                  ASL     A
+1931   F9EE 85 26               STA     VALUEL
+1932   F9F0             ;
+1933   F9F0             ;  Threats: $28 + WCC + WMAXC + piece value - BCC - 2*BMAXC
+1934   F9F0             ;
+1935   F9F0 A9 28               LDA     #$28
+1936   F9F2 18                  CLC
+1937   F9F3 65 3A               ADC     WCC
+1938   F9F5 65 39               ADC     WMAXC
+1939   F9F7 A6 22               LDX     PIECE
+1940   F9F9 7D 30 FE            ADC     POINTS,X
+1941   F9FC 38                  SEC
+1942   F9FD E5 32               SBC     BCC
+1943   F9FF E5 31               SBC     BMAXC
+1944   FA01 E5 31               SBC     BMAXC
+1945   FA03 90 03               BCC     ST4          ;underflow prevention
+1946   FA05 20 CD FD            JSR     ADDV
+1947   FA08             ;
+1948   FA08             ;  Mobility: ($50 + WMOB - PMOB - BMOB) / 2
+1949   FA08             ;
+1950   FA08 A9 50       ST4     LDA     #$50
+1951   FA0A 18                  CLC
+1952   FA0B 65 38               ADC     WMOB
+1953   FA0D 38                  SEC
+1954   FA0E E5 3C               SBC     PMOB
+1955   FA10 E5 30               SBC     BMOB
+1956   FA12 90 04               BCC     ST5          ;underflow prevention
+1957   FA14 4A                  LSR     A
+1958   FA15 20 CD FD            JSR     ADDV
+1959   FA18             ;
+1960   FA18             ;  Defence: $10 + WDEF - PDEF
+1961   FA18             ;
+1962   FA18 A9 10       ST5     LDA     #$10
+1963   FA1A 65 3B               ADC     WDEF
+1964   FA1C 38                  SEC
+1965   FA1D E5 3F               SBC     PDEF
+1966   FA1F 20 CD FD            JSR     ADDV
+1967   FA22 A5 8A               LDA     TREAT        ;threat in the exchange tree
+1968   FA24 10 05               BPL     ST6
+1969   FA26 A9 38               LDA     #$38
+1970   FA28 20 D9 FD            JSR     SUBV
+1971   FA2B             ;
+1972   FA2B A5 50       ST6     LDA     TMAX         ;opponent wins material in
+1973   FA2D F0 0A               BEQ     ST7          ;the exchange: -1, much: -3
+1974   FA2F C6 25               DEC     VALUE
+1975   FA31 C9 07               CMP     #$07
+1976   FA33 30 04               BMI     ST7
+1977   FA35 C6 25               DEC     VALUE
+1978   FA37 C6 25               DEC     VALUE
+1979   FA39             ;
+1980   FA39             ;  Do not move the same piece back and forth
+1981   FA39             ;
+1982   FA39 A5 22       ST7     LDA     PIECE
+1983   FA3B C5 5E               CMP     LASTP2       ;piece moved two moves ago
+1984   FA3D F0 06               BEQ     ST8
+1985   FA3F C5 5D               CMP     LASTP1       ;piece moved last time
+1986   FA41 D0 12               BNE     ST10
+1987   FA43 F0 0B               BEQ     ST9
+1988   FA45 A5 23       ST8     LDA     SQUARE       ;back to the same square
+1989   FA47 C5 5C               CMP     LASTM2
+1990   FA49 D0 05               BNE     ST9
+1991   FA4B A9 20               LDA     #$20
+1992   FA4D 20 D9 FD            JSR     SUBV
+1993   FA50 A9 10       ST9     LDA     #$10
+1994   FA52 20 D9 FD            JSR     SUBV
+1995   FA55             ;
+1996   FA55             ;  Material balance of the position (both sides, all pieces)
+1997   FA55             ;
+1998   FA55 A9 00       ST10    LDA     #$00
+1999   FA57 18                  CLC
+2000   FA58 A2 10               LDX     #$10
+2001   FA5A B4 00       ST11    LDY     BOARD,X      ;Chessmate's pieces
+2002   FA5C 30 03               BMI     ST12
+2003   FA5E 7D 30 FE            ADC     POINTS,X
+2004   FA61 CA          ST12    DEX
+2005   FA62 10 F6               BPL     ST11
+2006   FA64 A2 10               LDX     #$10
+2007   FA66 38                  SEC
+2008   FA67 B4 11       ST13    LDY     BK,X         ;minus the opponent's
+2009   FA69 30 03               BMI     ST14
+2010   FA6B FD 30 FE            SBC     POINTS,X
+2011   FA6E CA          ST14    DEX
+2012   FA6F 10 F6               BPL     ST13
+2013   FA71 C9 F5               CMP     #$F5         ;far behind:
+2014   FA73 30 73               BMI     ST16         ;no repetition test
+2015   FA75             ;
+2016   FA75             ;  Repetition: if this move and the last moves repeat the moves in
+2017   FA75             ;  the game record, VALUE - 6 (a draw is not wanted)
+2018   FA75             ;
+2019   FA75 48                  PHA
+2020   FA76 A6 22               LDX     PIECE        ;from square
+2021   FA78 B5 00               LDA     BOARD,X
+2022   FA7A A2 03               LDX     #$03
+2023   FA7C 20 F7 FA            JSR     RECCMP
+2024   FA7F D0 50               BNE     ST15
+2025   FA81 A2 08               LDX     #$08
+2026   FA83 20 F7 FA            JSR     RECCMP
+2027   FA86 D0 49               BNE     ST15
+2028   FA88 A2 0B               LDX     #$0B
+2029   FA8A 20 F7 FA            JSR     RECCMP
+2030   FA8D D0 42               BNE     ST15
+2031   FA8F A5 23               LDA     SQUARE       ;to square
+2032   FA91 A2 04               LDX     #$04
+2033   FA93 20 F7 FA            JSR     RECCMP
+2034   FA96 D0 39               BNE     ST15
+2035   FA98 A2 07               LDX     #$07
+2036   FA9A 20 F7 FA            JSR     RECCMP
+2037   FA9D D0 32               BNE     ST15
+2038   FA9F A2 0C               LDX     #$0C
+2039   FAA1 20 F7 FA            JSR     RECCMP
+2040   FAA4 D0 2B               BNE     ST15
+2041   FAA6 A5 71               LDA     PFROM        ;player's last move
+2042   FAA8 49 77               EOR     #$77
+2043   FAAA A2 05               LDX     #$05
+2044   FAAC 20 F7 FA            JSR     RECCMP
+2045   FAAF D0 20               BNE     ST15
+2046   FAB1 A2 0A               LDX     #$0A
+2047   FAB3 20 F7 FA            JSR     RECCMP
+2048   FAB6 D0 19               BNE     ST15
+2049   FAB8 A5 72               LDA     PTO
+2050   FABA 49 77               EOR     #$77
+2051   FABC A2 06               LDX     #$06
+2052   FABE 20 F7 FA            JSR     RECCMP
+2053   FAC1 D0 0E               BNE     ST15
+2054   FAC3 A2 09               LDX     #$09
+2055   FAC5 20 F7 FA            JSR     RECCMP
+2056   FAC8 D0 07               BNE     ST15
+2057   FACA A5 25               LDA     VALUE        ;repetition
+2058   FACC 38                  SEC
+2059   FACD E9 06               SBC     #$06
+2060   FACF 85 25               STA     VALUE
+2061   FAD1             ;
+2062   FAD1             ;  Ahead in material: exchanging pieces is good
+2063   FAD1             ;
+2064   FAD1 68          ST15    PLA
+2065   FAD2 C9 00               CMP     #$00
+2066   FAD4 30 12               BMI     ST16
+2067   FAD6 A5 40               LDA     WCAP0        ;a capture
+2068   FAD8 F0 2B               BEQ     ST17
+2069   FADA A5 25               LDA     VALUE        ;that does not lose
+2070   FADC C9 80               CMP     #$80
+2071   FADE 30 25               BMI     ST17
+2072   FAE0 A9 18               LDA     #$18
+2073   FAE2 20 CD FD            JSR     ADDV
+2074   FAE5 4C 05 FB            JMP     ST17
+2075   FAE8             ;
+2076   FAE8             ;  Behind in material: stalemate is good
+2077   FAE8             ;
+2078   FAE8 A6 30       ST16    LDX     BMOB         ;opponent cannot move
+2079   FAEA D0 19               BNE     ST17
+2080   FAEC C9 F6               CMP     #$F6
+2081   FAEE 30 15               BMI     ST17
+2082   FAF0 A9 90               LDA     #$90         ;stalemate
+2083   FAF2 85 25               STA     VALUE
+2084   FAF4 4C 8B FD            JMP     PUSH
+2085   FAF7             ;
+2086   FAF7             ;  RECCMP: compare A with the game record entry X places back
+2087   FAF7             ;
+2088   FAF7 A4 75       RECCMP  LDY     RECPTR
+2089   FAF9 88          RECC1   DEY
+2090   FAFA 10 02               BPL     RECC2
+2091   FAFC A0 1F               LDY     #$1F         ;wrap around
+2092   FAFE CA          RECC2   DEX
+2093   FAFF D0 F8               BNE     RECC1
+2094   FB01 D9 80 8B            CMP     RSRAM,Y
+2095   FB04 60                  RTS
+2096   FB05             ;
+2097   FB05             ;  Development: a piece (not the king) leaves the back rank
+2098   FB05             ;
+2099   FB05 A6 22       ST17    LDX     PIECE
+2100   FB07 F0 11               BEQ     ST18
+2101   FB09 B5 00               LDA     BOARD,X
+2102   FB0B 29 70               AND     #$70
+2103   FB0D D0 0B               BNE     ST18
+2104   FB0F A5 23               LDA     SQUARE
+2105   FB11 29 70               AND     #$70
+2106   FB13 F0 05               BEQ     ST18
+2107   FB15 A9 30               LDA     #$30
+2108   FB17 20 CD FD            JSR     ADDV
+2109   FB1A             ;
+2110   FB1A             ;  Opponent pawn may promote: test the promotion square after this
+2111   FB1A             ;  move. Not attacked by Chessmate: VALUE - $A. Always VALUEL - $50.
+2112   FB1A             ;
+2113   FB1A A5 81       ST18    LDA     PROMP
+2114   FB1C 30 34               BMI     ST20
+2115   FB1E 20 CE F7            JSR     MOVE         ;make the move
+2116   FB21 A5 70               LDA     CAPT
+2117   FB23 48                  PHA
+2118   FB24 20 F0 F2            JSR     REVERSE      ;opponent's side
+2119   FB27 A6 81               LDX     PROMP        ;put the pawn on the
+2120   FB29 B5 00               LDA     BOARD,X      ;promotion square
+2121   FB2B 48                  PHA
+2122   FB2C A5 82               LDA     PROMS
+2123   FB2E 95 00               STA     BOARD,X
+2124   FB30 8A                  TXA                  ;is it attacked?
+2125   FB31 20 00 F6            JSR     ATTACK
+2126   FB34 A6 81               LDX     PROMP        ;pawn back
+2127   FB36 68                  PLA
+2128   FB37 95 00               STA     BOARD,X
+2129   FB39 20 F0 F2            JSR     REVERSE
+2130   FB3C 68                  PLA
+2131   FB3D 85 70               STA     CAPT
+2132   FB3F 20 B4 F7            JSR     UMOVE        ;unmake the move
+2133   FB42 A5 47               LDA     INCHEK
+2134   FB44 10 07               BPL     ST19
+2135   FB46 A5 25               LDA     VALUE
+2136   FB48 38                  SEC
+2137   FB49 E9 0A               SBC     #$0A
+2138   FB4B 85 25               STA     VALUE
+2139   FB4D A9 50       ST19    LDA     #$50
+2140   FB4F 20 D9 FD            JSR     SUBV
+2141   FB52             ;
+2142   FB52             ;  More attacks than before the move
+2143   FB52             ;
+2144   FB52 A5 3A       ST20    LDA     WCC
+2145   FB54 38                  SEC
+2146   FB55 E5 3E               SBC     PCC
+2147   FB57 C9 10               CMP     #$10
+2148   FB59 30 14               BMI     ST21
+2149   FB5B 48                  PHA
+2150   FB5C A9 10               LDA     #$10
+2151   FB5E 20 CD FD            JSR     ADDV
+2152   FB61 68                  PLA
+2153   FB62 38                  SEC
+2154   FB63 A6 22               LDX     PIECE        ;more than the piece is worth
+2155   FB65 FD 30 FE            SBC     POINTS,X
+2156   FB68 30 05               BMI     ST21
+2157   FB6A A9 10               LDA     #$10
+2158   FB6C 20 CD FD            JSR     ADDV
+2159   FB6F             ;
+2160   FB6F             ;  Move to the square the opponent has just moved to
+2161   FB6F             ;
+2162   FB6F A5 23       ST21    LDA     SQUARE
+2163   FB71 C5 72               CMP     PTO
+2164   FB73 D0 05               BNE     ST22
+2165   FB75 A9 38               LDA     #$38
+2166   FB77 20 CD FD            JSR     ADDV
+2167   FB7A             ;
+2168   FB7A             ;  Pawn moves
+2169   FB7A             ;
+2170   FB7A A6 22       ST22    LDX     PIECE
+2171   FB7C E0 09               CPX     #$09
+2172   FB7E 10 03               BPL     ST23
+2173   FB80 4C 06 FC            JMP     ST30
+2174   FB83             ;
+2175   FB83 38          ST23    SEC                  ;double step next to an
+2176   FB84 A5 23               LDA     SQUARE       ;opponent pawn: en passant
+2177   FB86 F5 00               SBC     BOARD,X      ;possible, VALUE - 3
+2178   FB88 C9 20               CMP     #$20
+2179   FB8A D0 23               BNE     ST26
+2180   FB8C A5 23               LDA     SQUARE
+2181   FB8E 18                  CLC
+2182   FB8F 69 01               ADC     #$01         ;pawn on the right?
+2183   FB91 A2 08               LDX     #$08
+2184   FB93 D5 1A       ST24    CMP     BKP,X
+2185   FB95 F0 11               BEQ     ST25
+2186   FB97 CA                  DEX
+2187   FB98 10 F9               BPL     ST24
+2188   FB9A 38                  SEC                  ;pawn on the left?
+2189   FB9B E9 02               SBC     #$02
+2190   FB9D A2 08               LDX     #$08
+2191   FB9F D5 1A       ST24A   CMP     BKP,X
+2192   FBA1 F0 05               BEQ     ST25
+2193   FBA3 CA                  DEX
+2194   FBA4 10 F9               BPL     ST24A
+2195   FBA6 30 07               BMI     ST26
+2196   FBA8 A5 25       ST25    LDA     VALUE
+2197   FBAA 38                  SEC
+2198   FBAB E9 03               SBC     #$03
+2199   FBAD 85 25               STA     VALUE
+2200   FBAF             ;
+2201   FBAF A6 22       ST26    LDX     PIECE        ;the centre pawns (d2/e2)
+2202   FBB1 B5 00               LDA     BOARD,X
+2203   FBB3 C9 13               CMP     #$13
+2204   FBB5 F0 04               BEQ     ST27
+2205   FBB7 C9 14               CMP     #$14
+2206   FBB9 D0 05               BNE     ST28
+2207   FBBB A9 20       ST27    LDA     #$20
+2208   FBBD 20 CD FD            JSR     ADDV
+2209   FBC0             ;
+2210   FBC0 A5 23       ST28    LDA     SQUARE       ;to the centre
+2211   FBC2 C9 33               CMP     #$33
+2212   FBC4 F0 3B               BEQ     ST29C
+2213   FBC6 C9 34               CMP     #$34
+2214   FBC8 F0 37               BEQ     ST29C
+2215   FBCA C9 43               CMP     #$43
+2216   FBCC F0 33               BEQ     ST29C
+2217   FBCE C9 44               CMP     #$44
+2218   FBD0 F0 2F               BEQ     ST29C
+2219   FBD2 A6 46               LDX     TBEST        ;pawn not safe: no bonus
+2220   FBD4 D0 30               BNE     ST30
+2221   FBD6 29 70               AND     #$70         ;rank 7, 6 or 5
+2222   FBD8 C9 70               CMP     #$70
+2223   FBDA F0 0A               BEQ     ST29
+2224   FBDC C9 60               CMP     #$60
+2225   FBDE F0 1C               BEQ     ST29B
+2226   FBE0 C9 50               CMP     #$50
+2227   FBE2 F0 1D               BEQ     ST29C
+2228   FBE4 D0 20               BNE     ST30
+2229   FBE6             ;
+2230   FBE6 20 CE F7    ST29    JSR     MOVE         ;promotion: is the new queen
+2231   FBE9 A5 22               LDA     PIECE        ;attacked?
+2232   FBEB 20 00 F6            JSR     ATTACK
+2233   FBEE 20 B4 F7            JSR     UMOVE
+2234   FBF1 A5 47               LDA     INCHEK
+2235   FBF3 10 11               BPL     ST30
+2236   FBF5 A5 25               LDA     VALUE        ;no: VALUE + $10
+2237   FBF7 18                  CLC
+2238   FBF8 69 10               ADC     #$10
+2239   FBFA 85 25               STA     VALUE
+2240   FBFC A9 10       ST29B   LDA     #$10
+2241   FBFE 20 CD FD            JSR     ADDV
+2242   FC01 A9 15       ST29C   LDA     #$15
+2243   FC03 20 CD FD            JSR     ADDV
+2244   FC06             ;
+2245   FC06             ;  Open files: a queen or rook (piece 1-4) to a file without a
+2246   FC06             ;  Chessmate pawn
+2247   FC06             ;
+2248   FC06 A5 23       ST30    LDA     SQUARE
+2249   FC08 29 07               AND     #$07
+2250   FC0A 85 69               STA     TEMP         ;file
+2251   FC0C A2 07               LDX     #$07
+2252   FC0E B5 09       ST31    LDA     BOARDP,X     ;own pawn on the file?
+2253   FC10                                         ;(a captured pawn, $CC, counts as file 4)
+2254   FC10 29 07               AND     #$07
+2255   FC12 C5 69               CMP     TEMP
+2256   FC14 F0 5C               BEQ     ST35
+2257   FC16 CA                  DEX
+2258   FC17 10 F5               BPL     ST31
+2259   FC19 A6 22               LDX     PIECE
+2260   FC1B F0 55               BEQ     ST35         ;not the king
+2261   FC1D E0 05               CPX     #$05         ;queen or rook?
+2262   FC1F 10 51               BPL     ST35
+2263   FC21 B5 00               LDA     BOARD,X      ;already on this file
+2264   FC23 29 07               AND     #$07
+2265   FC25 C5 69               CMP     TEMP
+2266   FC27 F0 2A               BEQ     ST33
+2267   FC29 A2 07               LDX     #$07         ;opponent pawn on the file?
+2268   FC2B B5 1A       ST32    LDA     BKP,X
+2269   FC2D 29 07               AND     #$07
+2270   FC2F C5 69               CMP     TEMP
+2271   FC31 F0 20               BEQ     ST33
+2272   FC33 CA                  DEX
+2273   FC34 10 F5               BPL     ST32
+2274   FC36 A6 22               LDX     PIECE        ;open file: a rook to the
+2275   FC38 E0 03               CPX     #$03         ;file of opponent's king and
+2276   FC3A 30 17               BMI     ST33         ;queen: VALUE + $A
+2277   FC3C A5 11               LDA     BK
+2278   FC3E 29 0F               AND     #$0F
+2279   FC40 C5 69               CMP     TEMP
+2280   FC42 D0 0F               BNE     ST33
+2281   FC44 A5 13               LDA     BKQ
+2282   FC46 29 0F               AND     #$0F
+2283   FC48 C5 69               CMP     TEMP
+2284   FC4A D0 07               BNE     ST33
+2285   FC4C A5 25               LDA     VALUE
+2286   FC4E 18                  CLC
+2287   FC4F 69 0A               ADC     #$0A
+2288   FC51 85 25               STA     VALUE
+2289   FC53 A9 20       ST33    LDA     #$20
+2290   FC55 20 CD FD            JSR     ADDV
+2291   FC58 A2 04               LDX     #$04         ;another queen or rook on
+2292   FC5A B5 00       ST34    LDA     BOARD,X      ;the same file
+2293   FC5C 29 07               AND     #$07
+2294   FC5E C5 69               CMP     TEMP
+2295   FC60 D0 06               BNE     ST34A
+2296   FC62 E4 22               CPX     PIECE
+2297   FC64 F0 02               BEQ     ST34A
+2298   FC66 D0 05               BNE     ST34B
+2299   FC68 CA          ST34A   DEX
+2300   FC69 10 EF               BPL     ST34
+2301   FC6B 30 05               BMI     ST35
+2302   FC6D A9 10       ST34B   LDA     #$10
+2303   FC6F 20 CD FD            JSR     ADDV
+2304   FC72             ;
+2305   FC72             ;  Queen or rook to rank 7 or 8 (the opponent's ranks 2 and 1)
+2306   FC72             ;
+2307   FC72 A5 22       ST35    LDA     PIECE
+2308   FC74 F0 11               BEQ     ST36
+2309   FC76 C9 05               CMP     #$05
+2310   FC78 10 0D               BPL     ST36
+2311   FC7A A5 23               LDA     SQUARE
+2312   FC7C 29 60               AND     #$60
+2313   FC7E C9 60               CMP     #$60
+2314   FC80 D0 05               BNE     ST36
+2315   FC82 A9 18               LDA     #$18
+2316   FC84 20 CD FD            JSR     ADDV
+2317   FC87             ;
+2318   FC87             ;  Pieces (not king, not pawns) near the opponent's king are better
+2319   FC87             ;
+2320   FC87 A5 22       ST36    LDA     PIECE
+2321   FC89 F0 0D               BEQ     ST37
+2322   FC8B C9 09               CMP     #$09
+2323   FC8D 10 09               BPL     ST37
+2324   FC8F A5 11               LDA     BK           ;distance to the king
+2325   FC91 20 E9 FD            JSR     DIST
+2326   FC94 0A                  ASL     A            ;* 2
+2327   FC95 20 D9 FD            JSR     SUBV
+2328   FC98             ;
+2329   FC98             ;  Rook moves: remember the back rank squares a rook can reach with
+2330   FC98             ;  a quiet move. They are used to decide on castling.
+2331   FC98             ;
+2332   FC98 A5 22       ST37    LDA     PIECE
+2333   FC9A C9 03               CMP     #$03
+2334   FC9C F0 04               BEQ     ST38
+2335   FC9E C9 04               CMP     #$04
+2336   FCA0 D0 3A               BNE     ST40
+2337   FCA2 A5 25       ST38    LDA     VALUE        ;quiet move
+2338   FCA4 C9 80               CMP     #$80
+2339   FCA6 30 34               BMI     ST40
+2340   FCA8 C9 82               CMP     #$82
+2341   FCAA 10 30               BPL     ST40
+2342   FCAC A5 40               LDA     WCAP0        ;no capture
+2343   FCAE D0 2C               BNE     ST40
+2344   FCB0 A5 31               LDA     BMAXC        ;opponent cannot capture much
+2345   FCB2 C9 05               CMP     #$05
+2346   FCB4 10 26               BPL     ST40
+2347   FCB6 A5 23               LDA     SQUARE
+2348   FCB8 C9 01               CMP     #$01
+2349   FCBA D0 02               BNE     ST39A
+2350   FCBC 85 6F               STA     CSQ1
+2351   FCBE C9 02       ST39A   CMP     #$02
+2352   FCC0 D0 02               BNE     ST39B
+2353   FCC2 85 6E               STA     CSQ2
+2354   FCC4 C9 06       ST39B   CMP     #$06
+2355   FCC6 D0 02               BNE     ST39C
+2356   FCC8 85 6D               STA     CSQ6
+2357   FCCA C9 05       ST39C   CMP     #$05
+2358   FCCC D0 02               BNE     ST39D
+2359   FCCE 85 6C               STA     CSQ5
+2360   FCD0 C9 04       ST39D   CMP     #$04
+2361   FCD2 D0 02               BNE     ST39E
+2362   FCD4 85 6B               STA     CSQ4
+2363   FCD6 C9 03       ST39E   CMP     #$03
+2364   FCD8 D0 02               BNE     ST40
+2365   FCDA 85 6A               STA     CSQ3
+2366   FCDC             ;
+2367   FCDC             ;  Queen: do not bring her out early
+2368   FCDC             ;
+2369   FCDC A6 22       ST40    LDX     PIECE
+2370   FCDE E0 02               CPX     #$02
+2371   FCE0 D0 14               BNE     ST42
+2372   FCE2 A6 60               LDX     MOVNUM
+2373   FCE4 E0 05               CPX     #$05         ;moves 1-4: -$28
+2374   FCE6 10 05               BPL     ST41
+2375   FCE8 A9 20               LDA     #$20
+2376   FCEA 20 D9 FD            JSR     SUBV
+2377   FCED E0 09       ST41    CPX     #$09         ;moves 1-8: -$08
+2378   FCEF 10 05               BPL     ST42
+2379   FCF1 A9 08               LDA     #$08
+2380   FCF3 20 D9 FD            JSR     SUBV
+2381   FCF6             ;
+2382   FCF6             ;  Knights: not to the edge, develop from the back rank
+2383   FCF6             ;
+2384   FCF6 A6 22       ST42    LDX     PIECE
+2385   FCF8 E0 07               CPX     #$07
+2386   FCFA F0 04               BEQ     ST43
+2387   FCFC E0 08               CPX     #$08
+2388   FCFE D0 1E               BNE     ST45
+2389   FD00 A5 23       ST43    LDA     SQUARE
+2390   FD02 29 0F               AND     #$0F
+2391   FD04 C9 00               CMP     #$00
+2392   FD06 F0 04               BEQ     ST44
+2393   FD08 C9 07               CMP     #$07
+2394   FD0A D0 05               BNE     ST44A
+2395   FD0C A9 10       ST44    LDA     #$10
+2396   FD0E 20 D9 FD            JSR     SUBV
+2397   FD11 B5 00       ST44A   LDA     BOARD,X
+2398   FD13 29 70               AND     #$70
+2399   FD15 C9 00               CMP     #$00
+2400   FD17 D0 05               BNE     ST45
+2401   FD19 A9 08               LDA     #$08
+2402   FD1B 20 CD FD            JSR     ADDV
+2403   FD1E             ;
+2404   FD1E             ;  King: stay close to the own pawns. In the endgame (opponent has
+2405   FD1E             ;  little material) go to the centre, otherwise do not move.
+2406   FD1E             ;
+2407   FD1E A6 22       ST45    LDX     PIECE
+2408   FD20 D0 48               BNE     ST48
+2409   FD22 20 17 FE            JSR     PAWND        ;distance to the pawns, to
+2410   FD25 48                  PHA                  ;square
+2411   FD26 A5 23               LDA     SQUARE
+2412   FD28 48                  PHA
+2413   FD29 A5 00               LDA     BOARD        ;from square
+2414   FD2B 85 23               STA     SQUARE
+2415   FD2D 20 17 FE            JSR     PAWND
+2416   FD30 68                  PLA
+2417   FD31 85 23               STA     SQUARE
+2418   FD33 68                  PLA
+2419   FD34 38                  SEC                  ;closer: + 4 * difference
+2420   FD35 E5 51               SBC     TFLAG
+2421   FD37 B0 07               BCS     ST46
+2422   FD39 49 FF               EOR     #$FF
+2423   FD3B 0A                  ASL     A
+2424   FD3C 0A                  ASL     A
+2425   FD3D 20 CD FD            JSR     ADDV
+2426   FD40             ;
+2427   FD40 A2 09       ST46    LDX     #$09         ;opponent's material
+2428   FD42 A9 00               LDA     #$00         ;(pieces 1-9)
+2429   FD44 18                  CLC
+2430   FD45 B4 11       ST46A   LDY     BK,X
+2431   FD47 30 03               BMI     ST46B
+2432   FD49 7D 30 FE            ADC     POINTS,X
+2433   FD4C CA          ST46B   DEX
+2434   FD4D D0 F6               BNE     ST46A
+2435   FD4F C9 10               CMP     #$10         ;endgame?
+2436   FD51 10 12               BPL     ST47
+2437   FD53 A9 44               LDA     #$44         ;distance to the centre
+2438   FD55 20 E9 FD            JSR     DIST
+2439   FD58 85 51               STA     TFLAG
+2440   FD5A A9 20               LDA     #$20
+2441   FD5C 38                  SEC
+2442   FD5D E5 51               SBC     TFLAG
+2443   FD5F 20 CD FD            JSR     ADDV
+2444   FD62 4C 6A FD            JMP     ST48
+2445   FD65 A9 30       ST47    LDA     #$30         ;middle game: do not move
+2446   FD67 20 D9 FD            JSR     SUBV         ;the king
+2447   FD6A             ;
+2448   FD6A             ;  Opponent has only 1 or 2 replies: search for a mate in two.
+2449   FD6A             ;  STATE 5 for each reply, 6 for each Chessmate answer, 7 for the
+2450   FD6A             ;  opponent's answers to that (see JANUS).
+2451   FD6A             ;
+2452   FD6A A5 30       ST48    LDA     BMOB
+2453   FD6C C9 03               CMP     #$03
+2454   FD6E B0 1B               BCS     PUSH
+2455   FD70 A9 FD               LDA     #$FD
+2456   FD72 85 4C               STA     MATE2
+2457   FD74 A9 05               LDA     #$05
+2458   FD76 85 24               STA     STATE
+2459   FD78 A5 39               LDA     WMAXC
+2460   FD7A 48                  PHA
+2461   FD7B 20 A8 F7            JSR     GENRM
+2462   FD7E 68                  PLA
+2463   FD7F 85 39               STA     WMAXC
+2464   FD81 A5 4C               LDA     MATE2        ;all replies are mated:
+2465   FD83 C9 FF               CMP     #$FF
+2466   FD85 D0 04               BNE     PUSH
+2467   FD87 A9 F0               LDA     #$F0         ;very good
+2468   FD89 85 25               STA     VALUE
+2469   FD8B             ;
+2470   FD8B             ;  PUSH: the value of the move is compared to the best move and
+2471   FD8B             ;  replaces it if it is better
+2472   FD8B             ;
+2473   FD8B A2 04       PUSH    LDX     #$04         ;restore
+2474   FD8D 86 24               STX     STATE        ;STATE=4
+2475   FD8F A5 25               LDA     VALUE        ;is this best
+2476   FD91 C5 27               CMP     BESTV        ;move so far?
+2477   FD93 90 27               BCC     RETP
+2478   FD95 D0 08               BNE     PUSH1
+2479   FD97 A5 26               LDA     VALUEL
+2480   FD99 C5 28               CMP     BESTVL
+2481   FD9B 90 1F               BCC     RETP
+2482   FD9D F0 1D               BEQ     RETP
+2483   FD9F A5 25       PUSH1   LDA     VALUE        ;yes!
+2484   FDA1 85 27               STA     BESTV
+2485   FDA3 A5 26               LDA     VALUEL
+2486   FDA5 85 28               STA     BESTVL
+2487   FDA7 A5 22               LDA     PIECE        ;save it
+2488   FDA9 85 29               STA     BESTP
+2489   FDAB A5 23               LDA     SQUARE
+2490   FDAD 85 2A               STA     BESTM
+2491   FDAF A5 39               LDA     WMAXC        ;check?
+2492   FDB1 85 79               STA     CHECKV
+2493   FDB3 A5 27               LDA     BESTV        ;mate: stop thinking
+2494   FDB5 C9 FF               CMP     #$FF
+2495   FDB7 D0 03               BNE     RETP
+2496   FDB9 4C 4E F4            JMP     BESTMV
+2497   FDBC             ;
+2498   FDBC A9 00       RETP    LDA     #$00         ;clear for the next move
+2499   FDBE 85 8A               STA     TREAT
+2500   FDC0 85 52               STA     TLAST
+2501   FDC2 85 50               STA     TMAX
+2502   FDC4 85 46               STA     TBEST
+2503   FDC6 A9 05               LDA     #$05
+2504   FDC8 85 53               STA     TSAFE
+2505   FDCA 4C 7B FF            JMP     SHOWCK       ;show the clocks and RTS
+2506   FDCD             ;
+2507   FDCD             ;  ADDV: VALUE/VALUEL + A
+2508   FDCD             ;
+2509   FDCD 18          ADDV    CLC
+2510   FDCE 65 26               ADC     VALUEL
+2511   FDD0 85 26               STA     VALUEL
+2512   FDD2 A5 25               LDA     VALUE
+2513   FDD4 69 00               ADC     #$00
+2514   FDD6 85 25               STA     VALUE
+2515   FDD8 60                  RTS
+2516   FDD9             ;
+2517   FDD9             ;  SUBV: VALUE/VALUEL - A
+2518   FDD9             ;
+2519   FDD9 38          SUBV    SEC
+2520   FDDA 85 69               STA     TEMP
+2521   FDDC A5 26               LDA     VALUEL
+2522   FDDE E5 69               SBC     TEMP
+2523   FDE0 85 26               STA     VALUEL
+2524   FDE2 A5 25               LDA     VALUE
+2525   FDE4 E9 00               SBC     #$00
+2526   FDE6 85 25               STA     VALUE
+2527   FDE8 60                  RTS
+2528   FDE9             ;
+2529   FDE9             ;  DIST: distance between square A and SQUARE
+2530   FDE9             ;        (difference in ranks + difference in files)
+2531   FDE9             ;
+2532   FDE9 48          DIST    PHA
+2533   FDEA 4A                  LSR     A            ;rank
+2534   FDEB 4A                  LSR     A
+2535   FDEC 4A                  LSR     A
+2536   FDED 4A                  LSR     A
+2537   FDEE 85 69               STA     TEMP
+2538   FDF0 A5 23               LDA     SQUARE
+2539   FDF2 4A                  LSR     A
+2540   FDF3 4A                  LSR     A
+2541   FDF4 4A                  LSR     A
+2542   FDF5 4A                  LSR     A
+2543   FDF6 38                  SEC
+2544   FDF7 E5 69               SBC     TEMP
+2545   FDF9 B0 04               BCS     DIST1
+2546   FDFB 49 FF               EOR     #$FF         ;absolute value
+2547   FDFD 69 01               ADC     #$01
+2548   FDFF 85 69       DIST1   STA     TEMP
+2549   FE01 68                  PLA                  ;file
+2550   FE02 29 07               AND     #$07
+2551   FE04 85 68               STA     TEMP2
+2552   FE06 A5 23               LDA     SQUARE
+2553   FE08 29 07               AND     #$07
+2554   FE0A 38                  SEC
+2555   FE0B E5 68               SBC     TEMP2
+2556   FE0D B0 04               BCS     DIST2
+2557   FE0F 49 FF               EOR     #$FF         ;absolute value
+2558   FE11 69 01               ADC     #$01
+2559   FE13 18          DIST2   CLC
+2560   FE14 65 69               ADC     TEMP
+2561   FE16 60                  RTS
+2562   FE17             ;
+2563   FE17             ;  PAWND: sum of the distances from SQUARE to the pieces 10-17
+2564   FE17             ;  (pawns 10-16 and, as written, the opponent's king; pawn 9 is not
+2565   FE17             ;  counted). Result in A and TFLAG.
+2566   FE17             ;
+2567   FE17 A9 00       PAWND   LDA     #$00
+2568   FE19 85 51               STA     TFLAG
+2569   FE1B A2 08               LDX     #$08
+2570   FE1D B5 09       PAWND1  LDA     BOARDP,X
+2571   FE1F 30 08               BMI     PAWND2
+2572   FE21 20 E9 FD            JSR     DIST
+2573   FE24 18                  CLC
+2574   FE25 65 51               ADC     TFLAG
+2575   FE27 85 51               STA     TFLAG
+2576   FE29 CA          PAWND2  DEX
+2577   FE2A D0 F1               BNE     PAWND1
+2578   FE2C A5 51               LDA     TFLAG
+2579   FE2E 60                  RTS
+2580   FE2F             ;
+2581   FE2F             ;***********************************************************************
+2582   FE2F             ;
+2583   FE2F             ;  TABLES
+2584   FE2F             ;
+2585   FE2F             ;***********************************************************************
+2586   FE2F             ;
+2587   FE2F 00          NOVAL   .BYTE   $00          ;value 0 (POINTS-BK+$10)
+2588   FE30             ;
+2589   FE30             ;  POINTS: value of the pieces K, Q, Q, R, R, B, B, N, N, P x 8
+2590   FE30             ;
+2591   FE30 13 12 12 0A POINTS  .BYTE   $13,$12,$12,$0A,$0A,$06,$06,$05
+2591   FE34 0A 06 06 05
+2592   FE38 05 02 02 02         .BYTE   $05,$02,$02,$02,$02,$02,$02,$02
+2592   FE3C 02 02 02 02
+2593   FE40 02                  .BYTE   $02
+2594   FE41             ;
+2595   FE41             ;  MOVEX: move directions 1-16 (entry 0 not used)
+2596   FE41             ;    1-4  orthogonal (rook)      5-8  diagonal (bishop)
+2597   FE41             ;    9-16 knight                 5,6  pawn captures, 4 pawn ahead
+2598   FE41             ;
+2599   FE41 00 F0 FF 01 MOVEX   .BYTE   $00,$F0,$FF,$01,$10,$11,$0F,$EF,$F1
+2599   FE45 10 11 0F EF
+2599   FE49 F1
+2600   FE4A DF E1 EE F2         .BYTE   $DF,$E1,$EE,$F2,$12,$0E,$1F,$21
+2600   FE4E 12 0E 1F 21
+2601   FE52             ;
+2602   FE52             ;  SETW: start position, Chessmate white (as Microchess), 17 pieces
+2603   FE52             ;  per side: K, spare Q ($CC = not on the board), Q, R, R, B, B,
+2604   FE52             ;  N, N, P x 8
+2605   FE52             ;
+2606   FE52 03 CC 04 00 SETW    .BYTE   $03,$CC,$04,$00,$07,$02,$05,$01,$06
+2606   FE56 07 02 05 01
+2606   FE5A 06
+2607   FE5B 10 17 11 16         .BYTE   $10,$17,$11,$16,$12,$15,$14,$13
+2607   FE5F 12 15 14 13
+2608   FE63 73 CC 74 70         .BYTE   $73,$CC,$74,$70,$77,$72,$75,$71,$76
+2608   FE67 77 72 75 71
+2608   FE6B 76
+2609   FE6C 60 67 61 66         .BYTE   $60,$67,$61,$66,$62,$65,$64,$63
+2609   FE70 62 65 64 63
+2610   FE74             ;
+2611   FE74             ;  Level parameters, level 1-8
+2612   FE74             ;
+2613   FE74             ;  LVCKLO, LVCKHI: check test for CKLO <= STATE < CKHI
+2614   FE74             ;    levels 1-4: never, 5-6: STATE 0-7, 7-8: also STATE $FF
+2615   FE74             ;  LVDEPT: depth of the exchange tree
+2616   FE74             ;  LVXSRC: $00 = also follow quiet moves in the tree (level 8)
+2617   FE74             ;
+2618   FE74 00 00 00 00 LVCKLO  .BYTE   $00,$00,$00,$00,$00,$00,$FF,$FF
+2618   FE78 00 00 FF FF
+2619   FE7C 00 00 00 00 LVCKHI  .BYTE   $00,$00,$00,$00,$08,$08,$08,$08
+2619   FE80 08 08 08 08
+2620   FE84 FF FD FC FB LVDEPT  .BYTE   $FF,$FD,$FC,$FB,$FB,$FB,$FB,$FB
+2620   FE88 FB FB FB FB
+2621   FE8C 55 55 55 55 LVXSRC  .BYTE   $55,$55,$55,$55,$55,$55,$55,$00
+2621   FE90 55 55 55 00
+2622   FE94             ;
+2623   FE94             ;  PSYM: piece symbols for the verify mode (B), digits 1,2 of the
+2624   FE94             ;  display. Chessmate's pieces: blank + type, player's pieces: "-" +
+2625   FE94             ;  type. 1 pawn, 2 knight, 3 bishop, 5 rook, 8 queen, 9 king
+2626   FE94             ;
+2627   FE94 09 08 08 05 PSYM    .BYTE   $09,$08,$08,$05,$05,$03,$03,$02,$02
+2627   FE98 05 03 03 02
+2627   FE9C 02
+2628   FE9D 01 01 01 01         .BYTE   $01,$01,$01,$01,$01,$01,$01,$01
+2628   FEA1 01 01 01 01
+2629   FEA5 F9 F8 F8 F5         .BYTE   $F9,$F8,$F8,$F5,$F5,$F3,$F3,$F2,$F2
+2629   FEA9 F5 F3 F3 F2
+2629   FEAD F2
+2630   FEAE F1 F1 F1 F1         .BYTE   $F1,$F1,$F1,$F1,$F1,$F1,$F1,$F1
+2630   FEB2 F1 F1 F1 F1
+2631   FEB6             ;
+2632   FEB6             ;***********************************************************************
+2633   FEB6             ;
+2634   FEB6             ;  DISPLAY, KEYBOARD AND SOUND
+2635   FEB6             ;  (inspired by the KIM-1 monitor routines SCAND, AK and CONVD)
+2636   FEB6             ;
+2637   FEB6             ;***********************************************************************
+2638   FEB6             ;
+2639   FEB6             ;  SCAND: show DIS1, DIS2 on the 4 digits, once.
+2640   FEB6             ;  Move mode (DMODE bit 7 = 0): the first digit of each pair is a
+2641   FEB6             ;  letter (TABLE+0..$F), the second a digit (TABLE+$10..$1F), 0 is
+2642   FEB6             ;  blank. Clock mode (bit 7 = 1): all four are digits.
+2643   FEB6             ;  Bit 7 of LEDS goes to PA7 (the "Chessmate loses" LED), bits 3, 4
+2644   FEB6             ;  stay on port B.
+2645   FEB6             ;
+2646   FEB6 A9 FF       SCAND   LDA     #$FF         ;port A outputs
+2647   FEB8 8D 01 8B            STA     PADD
+2648   FEBB A6 78               LDX     LEDS         ;digit 0 + LED bits
+2649   FEBD A5 83               LDA     DIS1
+2650   FEBF 20 C4 FE            JSR     SCAN2
+2651   FEC2 A5 84               LDA     DIS2
+2652   FEC4 48          SCAN2   PHA                  ;two digits
+2653   FEC5 4A                  LSR     A
+2654   FEC6 4A                  LSR     A
+2655   FEC7 4A                  LSR     A
+2656   FEC8 4A                  LSR     A
+2657   FEC9 24 7F               BIT     DMODE        ;clock mode?
+2658   FECB 10 05               BPL     SCAN3
+2659   FECD 20 E0 FE            JSR     CONVDG       ;digit
+2660   FED0 F0 03               BEQ     SCAN4        ;(JMP)
+2661   FED2 20 E3 FE    SCAN3   JSR     CONVD        ;letter
+2662   FED5 68          SCAN4   PLA
+2663   FED6 29 0F               AND     #$0F
+2664   FED8 24 7F               BIT     DMODE        ;clock mode?
+2665   FEDA 30 04               BMI     CONVDG       ;digit
+2666   FEDC 29 0F               AND     #$0F
+2667   FEDE F0 07               BEQ     CONVS        ;0 is blank
+2668   FEE0 18          CONVDG  CLC                  ;digit table
+2669   FEE1 69 10               ADC     #$10
+2670   FEE3 A8          CONVD   TAY                  ;lookup conversion
+2671   FEE4 B9 C6 FF            LDA     TABLE,Y
+2672   FEE7 24 78       CONVS   BIT     LEDS         ;PA7: lose LED
+2673   FEE9 30 03               BMI     CONVL
+2674   FEEB 29 7F               AND     #$7F
+2675   FEED 2C                  .BYTE   $2C          ;BIT abs: skip the next instruction
+2676   FEEE 09 80       CONVL   ORA     #$80
+2677   FEF0 A0 00               LDY     #$00
+2678   FEF2 8C 00 8B            STY     SAD          ;turn off segments
+2679   FEF5 8E 02 8B            STX     SBD          ;output digit enable
+2680   FEF8 8D 00 8B            STA     SAD          ;output segments
+2681   FEFB E8                  INX                  ;next digit
+2682   FEFC A0 7F               LDY     #$7F         ;delay 500 cycles
+2683   FEFE 88          CONVD1  DEY
+2684   FEFF D0 FD               BNE     CONVD1
+2685   FF01 60                  RTS
+2686   FF02             ;
+2687   FF02             ;  GETKYC: get a key, the display shows the clocks
+2688   FF02             ;  GETKEY: get a key, the display shows DIS1/DIS2
+2689   FF02             ;  Waits for a new key (debounce with OLDKY), plays the key sound and
+2690   FF02             ;  returns the key code in A.
+2691   FF02             ;
+2692   FF02 38          GETKYC  SEC                  ;clock mode
+2693   FF03 24                  .BYTE   $24          ;BIT zp: skip CLC
+2694   FF04 18          GETKEY  CLC                  ;move mode
+2695   FF05 66 7F               ROR     DMODE
+2696   FF07 20 80 FF    GETK1   JSR     SHOW         ;display
+2697   FF0A 20 40 FF            JSR     KEYSCN       ;get key
+2698   FF0D C5 80               CMP     OLDKY        ;same key
+2699   FF0F F0 F6               BEQ     GETK1        ;(debounce)
+2700   FF11 85 80               STA     OLDKY
+2701   FF13 C9 00               CMP     #$00         ;no key
+2702   FF15 F0 F0               BEQ     GETK1
+2703   FF17             ;
+2704   FF17             ;  TUNE: four tones, pitch A, 2A, 4A, 8A (each key sounds different)
+2705   FF17             ;
+2706   FF17 C6 8B       TUNE    DEC     SNDCNT       ;$FF
+2707   FF19 20 9F FF    TUNE1   JSR     TONE
+2708   FF1C 0A                  ASL     A            ;one octave up
+2709   FF1D 46 8B               LSR     SNDCNT
+2710   FF1F 46 8B               LSR     SNDCNT
+2711   FF21 D0 F6               BNE     TUNE1
+2712   FF23 A5 80               LDA     OLDKY
+2713   FF25 60                  RTS
+2714   FF26             ;
+2715   FF26             ;  PLAYBT: play byte A (a square of Chessmate's move) as two tunes,
+2716   FF26             ;  high nibble then low nibble
+2717   FF26             ;
+2718   FF26 48          PLAYBT  PHA
+2719   FF27 4A                  LSR     A
+2720   FF28 4A                  LSR     A
+2721   FF29 4A                  LSR     A
+2722   FF2A 4A                  LSR     A
+2723   FF2B 20 31 FF            JSR     PLAYN
+2724   FF2E 68                  PLA
+2725   FF2F 29 0F               AND     #$0F
+2726   FF31 20 17 FF    PLAYN   JSR     TUNE
+2727   FF34             ;
+2728   FF34             ;  DLY64: show the display 64 times (move mode)
+2729   FF34             ;
+2730   FF34 98          DLY64   TYA
+2731   FF35 48                  PHA
+2732   FF36 A0 40               LDY     #$40
+2733   FF38 20 7D FF    DLY1    JSR     SHOWMD
+2734   FF3B 88                  DEY
+2735   FF3C D0 FA               BNE     DLY1
+2736   FF3E F0 36               BEQ     RESTY
+2737   FF40             ;
+2738   FF40             ;  KEYSCN: scan the keyboard. Rows 4 and 5 of the decoder, the keys
+2739   FF40             ;  pull PA0-PA6 low. Returns the key code in A (0 = no key):
+2740   FF40             ;    row 4: PA5 = 1 ... PA0 = 6
+2741   FF40             ;    row 5: PA6 = 7, PA5 = 8, PA4 = 9, PA3 = $0A ... PA0 = $0D
+2742   FF40             ;
+2743   FF40 98          KEYSCN  TYA
+2744   FF41 48                  PHA
+2745   FF42 8A                  TXA
+2746   FF43 48                  PHA
+2747   FF44 A9 80               LDA     #$80         ;PA0-PA6 inputs
+2748   FF46 8D 01 8B            STA     PADD
+2749   FF49 A2 FF               LDX     #$FF         ;row 4
+2750   FF4B AD 00 8B    KEYS1   LDA     SAD          ;read twice, until stable
+2751   FF4E CD 00 8B            CMP     SAD
+2752   FF51 D0 F8               BNE     KEYS1
+2753   FF53 09 80               ORA     #$80
+2754   FF55 49 FF               EOR     #$FF         ;key pressed?
+2755   FF57 D0 0B               BNE     KEYS2
+2756   FF59 E0 06               CPX     #$06         ;second row done:
+2757   FF5B F0 0E               BEQ     KEYS4        ;no key, A = 0
+2758   FF5D EE 02 8B            INC     SBD          ;row 5
+2759   FF60 A2 06               LDX     #$06
+2760   FF62 D0 E7               BNE     KEYS1
+2761   FF64 0A          KEYS2   ASL     A            ;find the bit
+2762   FF65 B0 03               BCS     KEYS3
+2763   FF67 E8                  INX
+2764   FF68 10 FA               BPL     KEYS2
+2765   FF6A 8A          KEYS3   TXA
+2766   FF6B 85 69       KEYS4   STA     TEMP
+2767   FF6D A9 04       KEYS5   LDA     #$04         ;decoder to row 4,
+2768   FF6F 05 78               ORA     LEDS         ;keep the LEDs
+2769   FF71 8D 02 8B            STA     SBD
+2770   FF74 68                  PLA
+2771   FF75 AA                  TAX
+2772   FF76 68          RESTY   PLA
+2773   FF77 A8                  TAY
+2774   FF78 A5 69               LDA     TEMP
+2775   FF7A 60                  RTS
+2776   FF7B             ;
+2777   FF7B             ;  SHOWCK: show the clocks once
+2778   FF7B             ;  SHOWMD: show DIS1/DIS2 once (move mode)
+2779   FF7B             ;  SHOW:   show the display once in the current mode. In clock mode
+2780   FF7B             ;          the clocks are copied to DIS1/DIS2 first.
+2781   FF7B             ;
+2782   FF7B 38          SHOWCK  SEC                  ;clock mode
+2783   FF7C 24                  .BYTE   $24          ;BIT zp: skip CLC
+2784   FF7D 18          SHOWMD  CLC                  ;move mode
+2785   FF7E 66 7F               ROR     DMODE
+2786   FF80 98          SHOW    TYA
+2787   FF81 48                  PHA
+2788   FF82 8A                  TXA
+2789   FF83 48                  PHA
+2790   FF84 24 7F               BIT     DMODE
+2791   FF86 10 08               BPL     SHOW1
+2792   FF88 A5 7C               LDA     CLOCK        ;white's minutes
+2793   FF8A 85 83               STA     DIS1
+2794   FF8C A5 7D               LDA     CLOCK+1      ;black's minutes
+2795   FF8E 85 84               STA     DIS2
+2796   FF90 20 B6 FE    SHOW1   JSR     SCAND
+2797   FF93 F0 D8               BEQ     KEYS5        ;(JMP) restore
+2798   FF95             ;
+2799   FF95             ;  BEEP: two tones $10 and two tones $08
+2800   FF95             ;  TONE8: two tones $08
+2801   FF95             ;  TONE2: two tones A
+2802   FF95             ;  TONE: one tone, pitch A (higher value = higher pitch). The decoder
+2803   FF95             ;  selects the speaker (output 6) and PB0 is toggled each time the
+2804   FF95             ;  phase accumulator overflows. Length 8 x X loops (X as on entry,
+2805   FF95             ;  0 = 256).
+2806   FF95             ;
+2807   FF95 A9 10       BEEP    LDA     #$10
+2808   FF97 20 9C FF            JSR     TONE2
+2809   FF9A A9 08       TONE8   LDA     #$08
+2810   FF9C 20 9F FF    TONE2   JSR     TONE
+2811   FF9F 85 69       TONE    STA     TEMP
+2812   FFA1 98                  TYA
+2813   FFA2 48                  PHA
+2814   FFA3 8A                  TXA
+2815   FFA4 48                  PHA
+2816   FFA5 A9 06               LDA     #$06         ;decoder output 6: speaker
+2817   FFA7 05 78               ORA     LEDS
+2818   FFA9 8D 02 8B            STA     SBD
+2819   FFAC A0 08               LDY     #$08
+2820   FFAE A5 69               LDA     TEMP
+2821   FFB0 18          TONE1   CLC                  ;phase + pitch
+2822   FFB1 65 69               ADC     TEMP
+2823   FFB3 48                  PHA
+2824   FFB4 2A                  ROL     A            ;carry -> bit 0
+2825   FFB5 29 01               AND     #$01
+2826   FFB7 4D 02 8B            EOR     SBD          ;toggle PB0 (output 6 <-> 7)
+2827   FFBA 8D 02 8B            STA     SBD
+2828   FFBD 68                  PLA
+2829   FFBE CA                  DEX
+2830   FFBF D0 EF               BNE     TONE1
+2831   FFC1 88                  DEY
+2832   FFC2 D0 EC               BNE     TONE1
+2833   FFC4 F0 A7               BEQ     KEYS5        ;(JMP) restore
+2834   FFC6             ;
+2835   FFC6             ;  TABLE: LED segment table (bit 0 = a ... bit 6 = g)
+2836   FFC6             ;  0-$F: letters (move mode, first digit), $10-$1F: digits
+2837   FFC6             ;
+2838   FFC6 00 77 7C 39 TABLE   .BYTE   $00,$77,$7C,$39,$5E,$79,$71,$3D ;blank A b C d E F G
+2838   FFCA 5E 79 71 3D
+2839   FFCE 76 00 53 00         .BYTE   $76,$00,$53,$00,$00,$40,$08,$40 ;H blank ? blank blank - _ -
+2839   FFD2 00 40 08 40
+2840   FFD6 3F 06 5B 4F         .BYTE   $3F,$06,$5B,$4F,$66,$6D,$7D,$07 ;0 1 2 3 4 5 6 7
+2840   FFDA 66 6D 7D 07
+2841   FFDE 7F 6F 53 00         .BYTE   $7F,$6F,$53,$00,$00,$40,$08,$00 ;8 9 ? blank blank - _ blank
+2841   FFE2 00 40 08 00
+2842   FFE6 00 00               .BYTE   $00,$00
+2843   FFE8             ;
+2844   FFE8             ;  Version
+2845   FFE8             ;
+2846   FFE8 43 48 45 53         .TEXT   "CHESSMATE 7.5"
+2846   FFEC 53 4D 41 54
+2846   FFF0 45 20 37 2E
+2846   FFF4 35
+2847   FFF5 00 00 00 00         .BYTE   $00,$00,$00,$00,$00
+2847   FFF9 00
+2848   FFFA             ;
+2849   FFFA             ;  6502 vectors
+2850   FFFA             ;
+2851   FFFA 00 00               .WORD   $0000        ;NMI (not used)
+2852   FFFC 00 F0               .WORD   COLD         ;RESET
+2853   FFFE 4C F3               .WORD   IRQ          ;IRQ/BRK: chess clock
+2854   0000             ;
+2855   0000                     .END
+
+ptasm: Number of errors = 0
