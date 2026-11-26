@@ -1,4 +1,4 @@
-# Commdore Chessmate
+# Commodore Chessmate
 
 A dump of the ROMs of the Commdore Chessmate, a reverse engineered source of the original, the manual.
 A version for the KIM-1 serial with a VT100 capable termianl
