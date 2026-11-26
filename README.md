@@ -12,7 +12,7 @@ A version for the KIM-1 serial with a VT100 capable termianl
 
 - **6502 assembler ptasm**
 
-
+![description](Chessmate%20for%20VT100/Chessmate%20VT%20screenshot.jpg)
 ## License
 
 This project is licensed under the MIT License - see the [LICENSE](LICENSE) file for details.
