@@ -2,6 +2,8 @@
 
 The Chessmate engine (Microchess 1.5 by Peter Jennings, Commodore Chessmate 1978) with its 32-opening book, on a KIM-1 with a VT100 terminal.
 
+![screenshot](CHESSVTscreen.png)
+
 ## Start
 
 1. Put the KIM-1 in TTY mode and connect an 80x24 VT100 (or compatible) terminal.
