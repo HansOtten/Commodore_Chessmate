@@ -5,8 +5,8 @@ The Chessmate engine (Microchess 1.5 by Peter Jennings, Commodore Chessmate 1978
 ## Start
 
 1. Put the KIM-1 in TTY mode and connect an 80x24 VT100 (or compatible) terminal.
-2. Load `CHESSVT.BIN` at **$2000** (RAM needed: $2000-$3FFF).
-3. Start at **$2000** (`2000 G`).
+2. Load `CHESSVT.pap` (RAM needed: $2000-$3FFF).
+3. Start (`2000 G`).
 
 The board is drawn with your pieces at the bottom. Dark squares are solid (reverse video), and each piece shows its colour and letter, e.g. WP or BK. You play white.
 
